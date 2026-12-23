@@ -29,6 +29,16 @@ The app prints the local URL (default `http://127.0.0.1:3847`). To override the 
 LOCAL_AI_PORT=3847 cargo run
 ```
 
+Supported environment variables:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `LOCAL_AI_PORT` | `3847` | Local HTTP port for the UI and API; missing/invalid values use `3847`, and an occupied port triggers free-port selection. |
+| `PS4_AI_PORT` | — | Legacy port fallback, used only when `LOCAL_AI_PORT` is unset. |
+| `RUST_LOG` | `info,tower_http=warn` | Optional tracing filter. |
+
+`.env.example` is a reference template. The application does not load `.env` files; set variables in the environment of the process that starts IChatty.
+
 ### Useful dev commands
 
 ```bash
@@ -42,8 +52,10 @@ cargo build --release
 
 ## Project layout
 
-- `src/main.rs` - app bootstrap, routes, static asset serving, shared state.
-- `src/api.rs` - HTTP handlers, chat orchestration, SSE, tool-calling loop.
+- `src/main.rs` - minimal binary entry point.
+- `src/app.rs` - app bootstrap, shared state, server binding, and top-level router composition.
+- `src/api.rs` - API router, HTTP handlers, chat orchestration, SSE, tool-calling loop, and OpenAPI metadata.
+- `src/frontend.rs` - embedded static asset serving.
 - `src/tools.rs` - research tools, evidence/context building, local search, cmd plan/exec.
 - `src/storage.rs` - config/history persistence (`storage.json`).
 - `static/` - embedded UI (`index.html`, `app.js`, `style.css`).
@@ -63,7 +75,7 @@ cargo build --release
 ## How to add a tool (quick checklist)
 
 1. Implement `tool_xxx` in `src/tools.rs` returning `ToolResponse` with evidence.
-2. Add an API handler + route (`src/api.rs`, `src/main.rs`).
+2. Add an API handler + route (`src/api.rs`); routes are composed by `src/app.rs`.
 3. (Optional) Add slash-command parsing in `maybe_run_slash_tool()`.
 4. (Optional) Add model tool schema in `tool_definitions()` and dispatch in `execute_tool_call()`.
 5. (Optional) Extend `/api/investigate` for streaming progress.

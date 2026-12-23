@@ -1,6 +1,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 /// Default base URL for an OpenAI-compatible local AI server.
@@ -9,7 +10,7 @@ const LEGACY_DEFAULT_API_URL: &str = "http://localhost:8080/v1";
 pub const DEFAULT_LIBRARY_PATH: &str = "~/Documents/AI_Library";
 pub const MAX_CONTEXT_CHARS: usize = 12_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AppConfig {
     /// Local AI API base URL. Legacy `ps4_url` is accepted when loading older configs.
     #[serde(alias = "ps4_url")]
@@ -26,11 +27,20 @@ pub struct AppConfig {
     pub reasoning_mode: String,
 }
 
-fn default_search_mode() -> String { "auto".to_string() }
-fn default_multi_sources() -> Vec<String> {
-    vec!["web".into(), "wikipedia".into(), "github".into(), "docs".into()]
+fn default_search_mode() -> String {
+    "auto".to_string()
 }
-fn default_reasoning_mode() -> String { "auto".to_string() }
+fn default_multi_sources() -> Vec<String> {
+    vec![
+        "web".into(),
+        "wikipedia".into(),
+        "github".into(),
+        "docs".into(),
+    ]
+}
+fn default_reasoning_mode() -> String {
+    "auto".to_string()
+}
 
 fn migrate_default_api_url(config: &mut AppConfig) -> bool {
     if config.api_url.trim_end_matches('/') == LEGACY_DEFAULT_API_URL {
@@ -41,7 +51,7 @@ fn migrate_default_api_url(config: &mut AppConfig) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SystemProfile {
     pub name: String,
     pub prompt: String,
@@ -95,7 +105,7 @@ impl AppConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
@@ -105,7 +115,7 @@ pub struct ChatMessage {
     pub tool_context: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Conversation {
     pub id: String,
     pub title: String,
@@ -168,8 +178,11 @@ impl Storage {
     }
 
     pub fn create_workspace(chat_id: &str) -> Result<PathBuf> {
-        let dir = Self::workspace_dir(chat_id).ok_or_else(|| anyhow::anyhow!("Invalid conversation workspace id"))?;
-        let parent = dir.parent().ok_or_else(|| anyhow::anyhow!("Invalid workspace path"))?;
+        let dir = Self::workspace_dir(chat_id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid conversation workspace id"))?;
+        let parent = dir
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Invalid workspace path"))?;
         fs::create_dir_all(Self::data_dir())?;
         match fs::symlink_metadata(parent) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
@@ -187,7 +200,8 @@ impl Storage {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&dir)?,
             Err(error) => return Err(error.into()),
         }
-        Self::existing_workspace_dir(chat_id).ok_or_else(|| anyhow::anyhow!("Could not resolve workspace directory"))
+        Self::existing_workspace_dir(chat_id)
+            .ok_or_else(|| anyhow::anyhow!("Could not resolve workspace directory"))
     }
 
     pub fn existing_workspace_dir(chat_id: &str) -> Option<PathBuf> {

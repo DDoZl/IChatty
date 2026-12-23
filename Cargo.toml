@@ -24,6 +24,8 @@ bytes = "1"
 url = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+utoipa = { version = "5.4", features = ["axum_extras"] }
+utoipa-swagger-ui = { version = "8.1", features = ["axum"] }
 
 [profile.release]
 lto = true

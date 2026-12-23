@@ -29,7 +29,7 @@ The app is a native Rust binary (Axum) that serves an embedded web UI, proxies c
 ```text
 +---------------------------+        HTTP/SSE         +----------------------+
 |  Browser UI (static/)     | <---------------------> |  Rust server (Axum)  |
-|  index.html/app.js/css    |  /api/*  +  / (assets)  |  src/main.rs/api.rs  |
+|  index.html/app.js/css    |  /api/*  +  / (assets)  |  app.rs/api.rs/frontend.rs |
 +-------------+-------------+                         +----+-----------+-----+
               |                                            |           |
               | user message / tool click                  |           |
@@ -69,6 +69,16 @@ Optional port override:
 ```bash
 LOCAL_AI_PORT=3847 cargo run
 ```
+
+Environment variables:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `LOCAL_AI_PORT` | `3847` | Local HTTP port for the UI and API. Missing/invalid values use `3847`; if the port is occupied, IChatty selects a free port and prints its URL. |
+| `PS4_AI_PORT` | — | Legacy fallback for the port; read only when `LOCAL_AI_PORT` is unset. |
+| `RUST_LOG` | `info,tower_http=warn` | Optional tracing filter, for example `RUST_LOG=debug`. |
+
+`.env.example` lists the supported variables, but IChatty does **not** automatically load `.env` files. Export the variables in the process environment. If both port variables are unset, the default remains `3847`.
 
 ### Build (release)
 
@@ -136,6 +146,9 @@ See:
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) - module and request-flow details.
 - [`docs/TOOLS.md`](docs/TOOLS.md) - tool contracts and how to add a new tool.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) - setup, conventions, and a manual smoke-test checklist.
+- OpenAPI JSON: `http://127.0.0.1:<port>/api-docs/openapi.json`; Swagger UI: `http://127.0.0.1:<port>/swagger-ui` (same local port as the app).
+
+Swagger UI assets are embedded in the binary at build time; they are not loaded from a CDN at runtime. The first dependency build may download the upstream Swagger UI archive unless a local build cache is already available.
 
 Useful commands:
 

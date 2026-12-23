@@ -5,8 +5,9 @@ This document describes how IChatty (executable name: `ichatty`; legacy data dir
 ## Overview
 
 - **Frontend**: static HTML/CSS/JS served by the Rust backend (`static/`). No build step.
-- **Backend**: Axum server (`src/`) that:
-  - serves the UI,
+- **Backend**: one local Axum server (`src/`) that:
+  - composes separate API and frontend routers on the same origin,
+  - serves the embedded UI,
   - stores config/history locally,
   - proxies chat to a configurable OpenAI-compatible local AI endpoint,
   - runs research tools and produces evidence-tagged context (`[S#]`).
@@ -14,19 +15,21 @@ This document describes how IChatty (executable name: `ichatty`; legacy data dir
 
 ## Modules
 
-### `src/main.rs`
-- Wires dependencies and application state.
-- Embeds `static/` via `rust-embed` and serves it with a fallback static handler.
-- Defines routes (`/api/config`, `/api/chat`, `/api/investigate`, tool endpoints, history, logs).
-- Holds shared `AppState`:
+### `src/main.rs`, `src/app.rs`, and `src/frontend.rs`
+- `main.rs` is the binary entry point; `app.rs` initializes tracing and application state, composes routers, binds the server, and opens the app window.
+- The API, Swagger UI, and embedded frontend share one loopback listener; frontend API requests stay same-origin.
+- `frontend.rs` embeds `static/` via `rust-embed` and serves the assets.
+- `app.rs` holds shared `AppState`:
   - `client: reqwest::Client` (HTTP client, rustls, browser-like UA).
   - `model_lock: Arc<Mutex<()>>` (serializes access to the local AI server; strict queue).
   - `storage: Arc<Mutex<Storage>>` (config + conversations).
   - `logs: Arc<Mutex<Vec<Value>>>` (in-memory ring buffer, max 200).
-- On startup: loads storage, binds `127.0.0.1:${LOCAL_AI_PORT:-3847}` (`PS4_AI_PORT` is also accepted for existing installs), prints the URL, and tries to open an app window (Chrome/Chromium/Brave) before falling back to `xdg-open`.
+- On startup: loads storage, binds `127.0.0.1:${LOCAL_AI_PORT:-3847}` (`PS4_AI_PORT` is the legacy fallback), prints the URL, and tries to open an app window (Chrome/Chromium/Brave) before falling back to `xdg-open`.
 
 ### `src/api.rs`
-HTTP handlers and the chat orchestration layer.
+API router, OpenAPI/Swagger documentation, HTTP handlers, and the chat orchestration layer.
+
+The generated OpenAPI document covers the HTTP API (including request/response schemas and SSE media types). It is served locally at `/api-docs/openapi.json`, with Swagger UI at `/swagger-ui`; these routes use the same loopback listener as the app. Swagger UI assets are embedded in the binary at build time and are not requested from a CDN at runtime.
 
 Key responsibilities:
 - **Config/health**: `get_config`, `set_config`, `health` (checks `GET <api_url>/models` with a short timeout; older configs using `ps4_url` still load).
@@ -74,6 +77,16 @@ Persistence and data model.
 - `index.html` - layout (sidebar history, chat context bar, slash-command picker, collapsible reasoning/activity controls, Configuration modal, logs modal).
 - `app.js` - UI state, slash-command keyboard navigation, streaming SSE, collapsible investigation cards, logs modal, and command confirmation flow.
 - `style.css` - styling, streaming/research indicators, and reduced-motion support.
+
+### Environment variables
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `LOCAL_AI_PORT` | `3847` | Loopback HTTP port for UI, API, and API docs. Missing/invalid values use `3847`; if it cannot bind, the server selects a free port and prints it. |
+| `PS4_AI_PORT` | — | Legacy fallback, read only when `LOCAL_AI_PORT` is unset. |
+| `RUST_LOG` | `info,tower_http=warn` | Optional tracing filter. |
+
+`.env.example` is a reference only. The binary reads process environment variables and does not load `.env`; no dotenv loader is configured.
 
 ## Request flow: chat (`POST /api/chat`, SSE)
 
@@ -171,6 +184,6 @@ Notes:
 - DuckDuckGo HTML scraping and some extractors can break or be rate-limited.
 - Local library search is simple token matching over `.md/.txt` (not a vector index).
 - The tool-calling probe assumes OpenAI-compatible tool-call semantics; unsupported servers fall back to streaming. 
-- The frontend is a single `static/app.js` file (no bundler, no ES modules yet). Extracting it into ES modules would be a good future refactor; the backend modules (`src/main.rs`, `src/api.rs`, `src/tools.rs`, `src/storage.rs`) are already separated.
+- The frontend is a single `static/app.js` file (no bundler, no ES modules yet). Extracting it into ES modules would be a good future refactor.
 
 The project is under active development; prefer small, well-tested changes and update the documentation alongside behavior changes.
