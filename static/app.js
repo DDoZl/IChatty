@@ -9,7 +9,9 @@
     think: false,
     generating: false,
     abortController: null,
+    currentStreamChatId: null,
     sessionTokens: { prompt: 0, completion: 0, total: 0, cached: null },
+    tokensByChat: {},
     healthTimer: null,
     searchMode: 'auto',
     lastModel: '-',
@@ -146,6 +148,10 @@
     if (pillName) pillName.textContent = name;
     const btn = $('activeProfileBtn');
     if (btn) btn.title = `Edit ${name}`;
+    const emptyIcon = $('emptyIcon');
+    if (emptyIcon) emptyIcon.innerHTML = avatarContent(avatar, name);
+    const emptyTitle = $('emptyTitle');
+    if (emptyTitle) emptyTitle.textContent = name;
     renderProfileList();
     if (state.messages && state.messages.length) renderMessages();
   }
@@ -161,15 +167,46 @@
     return state.conversations.find(c => c.id === state.activeId) || null;
   }
 
+  function emptyTokenStats() {
+    return { prompt: 0, completion: 0, total: 0, cached: null };
+  }
+
+  function updateChatBar() {
+    const title = $('chatTitle');
+    const meta = $('chatMeta');
+    if (title) {
+      const conv = state.conversations.find(c => c.id === state.activeId);
+      title.textContent = (conv && conv.title) || 'New chat';
+      title.title = title.textContent;
+    }
+    if (meta) {
+      const count = state.messages.filter(m => m.role === 'user' || m.role === 'assistant').length;
+      const total = state.sessionTokens.total || 0;
+      meta.textContent = `${count} message${count === 1 ? '' : 's'} · ${total.toLocaleString('en-US')} tokens`;
+    }
+  }
+
+  function resetSessionTokensForChat(chatId) {
+    const key = chatId || '__none__';
+    if (!state.tokensByChat[key]) state.tokensByChat[key] = emptyTokenStats();
+    state.sessionTokens = { ...state.tokensByChat[key] };
+    saveSessionTokensToUI();
+  }
+
   function saveSessionTokensToUI() {
     $('statPrompt').textContent = String(state.sessionTokens.prompt || 0);
     $('statCompletion').textContent = String(state.sessionTokens.completion || 0);
     $('statTotal').textContent = String(state.sessionTokens.total || 0);
     $('statCached').textContent = state.sessionTokens.cached == null ? '-' : String(state.sessionTokens.cached);
+    updateChatBar();
   }
 
-  function updateTokenStats(usage) {
+  function updateTokenStats(usage, chatId) {
     if (!usage) return;
+    const targetId = chatId || state.activeId || '__none__';
+    if (!state.tokensByChat[targetId]) state.tokensByChat[targetId] = emptyTokenStats();
+    const bucket = state.tokensByChat[targetId];
+
     const prompt = Number(usage.prompt_tokens || usage.input_tokens || 0);
     const completion = Number(usage.completion_tokens || usage.output_tokens || 0);
     const total = Number(usage.total_tokens || (prompt + completion) || 0);
@@ -180,11 +217,16 @@
     } else if (usage.cached_tokens != null) {
       cached = Number(usage.cached_tokens);
     }
-    state.sessionTokens.prompt += prompt;
-    state.sessionTokens.completion += completion;
-    state.sessionTokens.total += total;
-    if (cached != null) state.sessionTokens.cached = (state.sessionTokens.cached || 0) + cached;
-    saveSessionTokensToUI();
+    bucket.prompt += prompt;
+    bucket.completion += completion;
+    bucket.total += total;
+    if (cached != null) bucket.cached = (bucket.cached || 0) + cached;
+
+    // Only reflect in the visible counters when the usage belongs to the active chat.
+    if ((chatId || state.activeId) === state.activeId) {
+      state.sessionTokens = { ...bucket };
+      saveSessionTokensToUI();
+    }
   }
 
   // ---------- Minimal Markdown renderer (offline) ----------
@@ -301,6 +343,7 @@
     }
     syncProfileEditor();
     syncProfileUI();
+    resetSessionTokensForChat(state.activeId);
   }
 
   async function saveConfig(patch) {
@@ -371,9 +414,11 @@
       del.onclick = async (ev) => {
         ev.stopPropagation();
         await api(`/api/history/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
+        delete state.tokensByChat[c.id];
         if (state.activeId === c.id) {
           state.activeId = null;
           state.messages = [];
+          resetSessionTokensForChat(null);
           renderMessages();
         }
         await loadHistory();
@@ -388,9 +433,16 @@
       item.appendChild(del);
       list.appendChild(item);
     }
+    updateChatBar();
   }
 
   async function openConversation(id) {
+    if (state.generating) {
+      setStatus('Stop the current response before switching chats.');
+      return;
+    }
+    // Never carry token counters across chats.
+    resetSessionTokensForChat(id);
     const data = await api(`/api/history/${encodeURIComponent(id)}`);
     const conv = data.conversation;
     state.activeId = conv.id;
@@ -401,9 +453,11 @@
       tool_context: m.tool_context || null,
       toolInfo: m.toolInfo || null,
       investigation: m.investigation || null,
+      cmdPlan: m.cmdPlan || null,
     }));
     renderHistory();
     renderMessages();
+    setStatus('Ready');
   }
 
   async function persistActiveConversation() {
@@ -454,10 +508,15 @@
   }
 
   async function createNewChat() {
+    if (state.generating) {
+      setStatus('Stop the current response before switching chats.');
+      return;
+    }
     const data = await api('/api/new_chat', { method: 'POST' });
     const conv = data.conversation;
     state.activeId = conv.id;
     state.messages = [];
+    resetSessionTokensForChat(state.activeId);
     await loadHistory();
     state.activeId = conv.id;
     renderHistory();
@@ -470,12 +529,15 @@
     wrap.innerHTML = '';
 
     if (!state.messages.length) {
+      const p = activeProfile();
+      const name = p ? (p.name || 'Assistant') : 'Assistant';
       wrap.innerHTML = `
         <div class="empty-state" id="emptyState">
-          <div class="empty-icon">◆</div>
-          <h1>Local Assistant</h1>
-          <p>A local assistant connected to your PS4 with Garlic LLM. Fast, private, and equipped with tools.</p>
+          <div class="empty-icon" id="emptyIcon">${avatarContent(p && p.avatar, name)}</div>
+          <h1 id="emptyTitle">${esc(name)}</h1>
+          <p>A local assistant connected to your PS4 with Garlic LLM. Each chat keeps its own context and token counts.</p>
         </div>`;
+      updateChatBar();
       return;
     }
 
@@ -483,6 +545,7 @@
       const m = state.messages[i];
       wrap.appendChild(renderMessage(m, i));
     }
+    updateChatBar();
     scrollToBottom();
   }
 
@@ -621,6 +684,8 @@
   }
 
   function updateLastAssistantInDOM() {
+    // If the user switched chats while a stream is running, don't touch the visible DOM.
+    if (state.currentStreamChatId && state.currentStreamChatId !== state.activeId) return;
     // Re-render only last assistant for streaming performance
     const idx = state.messages.length - 1;
     const m = state.messages[idx];
@@ -671,7 +736,7 @@
     renderMessages();
     setStatus('Executing command...');
     try {
-      const res = await api('/api/tools/cmd/exec', { method: 'POST', body: JSON.stringify({ command: m.cmdPlan.command }) });
+      const res = await api('/api/tools/cmd/exec', { method: 'POST', body: JSON.stringify({ command: m.cmdPlan.command, conversation_id: state.activeId }) });
       const out = [
         `Command: ${res.command}`,
         `Exit code: ${res.exit_code == null ? 'N/A' : res.exit_code}`,
@@ -852,7 +917,9 @@
   }
 
   async function sendToModel(persistAfter = true) {
-    // Build messages payload (only role/content)
+    // Build messages payload (only role/content) for THIS chat only.
+    const targetChatId = state.activeId;
+    state.currentStreamChatId = targetChatId;
     const payloadMessages = state.messages
       .filter(m => m.role === 'user' || m.role === 'assistant')
       .map(m => ({ role: m.role, content: m.content || '' }));
@@ -874,7 +941,7 @@
           messages: payloadMessages,
           think: !!state.think,
           auto_tools: true,
-          conversation_id: state.activeId,
+          conversation_id: targetChatId,
           search_mode: state.searchMode || 'auto',
         }),
         signal: state.abortController.signal,
@@ -920,11 +987,15 @@
       }
     } finally {
       assistantMsg.reasoningStreaming = false;
-      setGenerating(false);
-      state.abortController = null;
-      setStatus('Ready');
-      updateLastAssistantInDOM();
-      if (persistAfter) await persistActiveConversation();
+      const sameChat = targetChatId === state.activeId;
+      if (state.currentStreamChatId === targetChatId) state.currentStreamChatId = null;
+      if (sameChat) {
+        setGenerating(false);
+        state.abortController = null;
+        setStatus('Ready');
+        updateLastAssistantInDOM();
+        if (persistAfter) await persistActiveConversation();
+      }
       refreshHealth();
     }
   }
@@ -968,7 +1039,7 @@
         break;
       }
       case 'usage': {
-        if (data.usage) updateTokenStats(data.usage);
+        if (data.usage) updateTokenStats(data.usage, state.currentStreamChatId);
         break;
       }
       case 'tool': {
@@ -1010,7 +1081,7 @@
         break;
       }
       case 'done': {
-        if (data.usage) updateTokenStats(data.usage);
+        if (data.usage) updateTokenStats(data.usage, state.currentStreamChatId);
         assistantMsg.reasoningStreaming = false;
         updateLastAssistantInDOM();
         break;

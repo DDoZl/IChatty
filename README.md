@@ -16,9 +16,9 @@ The app is a native Rust binary (Axum) that serves an embedded web UI, proxies c
 - **Search mode** configurable (auto/web/github/wikipedia/arxiv/docs/arbol/multi) in the Configuration modal.
 - **Local library search** (`/arbol`) over `.md` and `.txt` files in a configured folder.
 - **Command planning/execution with confirmation** (`/cmd` plans; execution happens only after an explicit UI action).
-- **Conversation history** stored locally (create/list/load/delete).
+- **Conversation history** stored locally (create/list/load/delete), with isolated context: each chat sends only its own messages to the model, and token counters are tracked per chat and reset on switch.
 - **Assistant profiles** (name, system prompt, and photo/emoji; editable in the UI, persisted locally, shown beside assistant messages).
-- **Basic observability**: health check, session token stats (from PS4 usage), and an in-memory API log.
+- **Basic observability**: health check, per-chat token stats (from PS4 usage), a chat context bar showing the active chat's title/message/token counts, and an in-memory API log split by chat.
 
 ## Architecture (high level)
 

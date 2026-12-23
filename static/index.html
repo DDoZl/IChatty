@@ -26,11 +26,12 @@
       </div>
 
       <div class="panel stats">
-        <div class="panel-title">Session</div>
+        <div class="panel-title">This chat</div>
         <div class="stat-row"><span>Prompt tokens</span><strong id="statPrompt">0</strong></div>
         <div class="stat-row"><span>Completion tokens</span><strong id="statCompletion">0</strong></div>
-        <div class="stat-row"><span>Session total</span><strong id="statTotal">0</strong></div>
+        <div class="stat-row"><span>Total tokens</span><strong id="statTotal">0</strong></div>
         <div class="stat-row"><span>Cached context</span><strong id="statCached">-</strong></div>
+        <div class="hint">Counts track this chat only and reset when you switch chats.</div>
       </div>
 
       <div class="sidebar-footer">
@@ -58,12 +59,20 @@
         </div>
       </header>
 
+      <div class="chat-bar" id="chatBar">
+        <div class="chat-bar-left">
+          <span class="chat-bar-title" id="chatTitle">New chat</span>
+          <span class="chat-bar-meta" id="chatMeta">0 messages · 0 tokens</span>
+        </div>
+        <span class="chat-context-note" title="Only this chat's messages are sent to the model. Other chats never enter the prompt.">Isolated context</span>
+      </div>
+
       <section class="chat" id="chat">
         <div class="messages" id="messages">
           <div class="empty-state" id="emptyState">
-            <div class="empty-icon">◆</div>
-            <h1>Local Assistant</h1>
-            <p>A local assistant connected to your PS4 with Garlic LLM. Fast, private, and equipped with tools.</p>
+            <div class="empty-icon" id="emptyIcon">◆</div>
+            <h1 id="emptyTitle">Local Assistant</h1>
+            <p>A local assistant connected to your PS4 with Garlic LLM. Each chat keeps its own context and token counts.</p>
           </div>
         </div>
       </section>

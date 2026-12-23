@@ -408,15 +408,22 @@ pub async fn tool_cmd_plan(Json(payload): Json<CmdPlanReq>) -> impl IntoResponse
 #[derive(Debug, Deserialize)]
 pub struct CmdExecReq {
     pub command: String,
+    /// Optional conversation id; when omitted, falls back to the active conversation.
+    #[serde(default)]
+    pub conversation_id: Option<String>,
 }
 
 pub async fn tool_cmd_exec(State(state): State<AppState>, Json(payload): Json<CmdExecReq>) -> impl IntoResponse {
     // No PS4 lock here; command runs locally. The result may be sent to PS4 later by /chat.
-    // If the current conversation has a workspace folder (created via /create), run the
-    // command from that folder so files created there can be executed directly.
+    // If the conversation has a workspace folder (created via /create), run the command from
+    // that folder so files created there can be executed directly.
     let cwd = {
         let st = state.storage.lock().await;
-        match st.active_conversation_id.clone() {
+        let target = payload
+            .conversation_id
+            .clone()
+            .or_else(|| st.active_conversation_id.clone());
+        match target {
             Some(id) => {
                 let dir = storage::Storage::workspace_dir(&id);
                 if dir.is_dir() { Some(dir) } else { None }
@@ -521,12 +528,24 @@ fn sse_event(name: &str, data: Value) -> Event {
 }
 
 pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest>) -> Response {
-    // Prepare config snapshot
+    // Prepare config snapshot. NEVER fall back to the active conversation for an explicit
+    // chat request: each chat must stay isolated from the others.
     let (config, conv_id) = {
         let st = state.storage.lock().await;
-        let conv_id = payload.conversation_id.clone().or_else(|| st.active_conversation_id.clone());
+        let conv_id = payload
+            .conversation_id
+            .clone()
+            .filter(|id| st.conversations.iter().any(|c| &c.id == id));
         (st.config.clone(), conv_id)
     };
+
+    if payload.conversation_id.is_some() && conv_id.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "Unknown conversation_id"})),
+        )
+            .into_response();
+    }
 
     let ps4_url = config.ps4_url.trim_end_matches('/').to_string();
     let system_prompt = config.active_prompt();
@@ -549,7 +568,7 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
     let mut tool_context_note: Option<String> = None;
     if let Some(last) = messages.iter().rev().find(|m| m.role == "user").cloned() {
         let trimmed = last.content.trim();
-        if let Some(tool_res) = maybe_run_slash_tool(&state, &config.library_path, trimmed).await {
+        if let Some(tool_res) = maybe_run_slash_tool(&state, &config.library_path, trimmed, conv_id.as_deref()).await {
             let ctx = if tool_res.context.trim().is_empty() {
                 tool_res.error.clone().unwrap_or_else(|| "(no result)".into())
             } else {
@@ -907,14 +926,23 @@ async fn execute_tool_call(client: &reqwest::Client, library_path: &str, name: &
     }
 }
 
-async fn maybe_run_slash_tool(state: &AppState, library_path: &str, text: &str) -> Option<tools::ToolResponse> {
+async fn maybe_run_slash_tool(state: &AppState, library_path: &str, text: &str, conv_id: Option<&str>) -> Option<tools::ToolResponse> {
     let trimmed = text.trim();
     if trimmed.contains("[TOOL CONTEXT]") { return None; }
     if trimmed == "/create" || trimmed.starts_with("/create ") {
-        // Create a workspace folder for the current conversation.
-        let st = state.storage.lock().await;
-        let conv_id = st.active_conversation_id.clone().unwrap_or_default();
-        let dir = storage::Storage::workspace_dir(&conv_id);
+        // Create a workspace folder for the conversation that sent this message.
+        let Some(conv_id) = conv_id else {
+            return Some(tools::ToolResponse {
+                ok: false,
+                tool: "create".to_string(),
+                query: String::new(),
+                context: String::new(),
+                items: vec![],
+                sources: vec![],
+                error: Some("No active conversation for /create".into()),
+            });
+        };
+        let dir = storage::Storage::workspace_dir(conv_id);
         let _ = std::fs::create_dir_all(&dir);
         return Some(tools::ToolResponse {
             ok: true,

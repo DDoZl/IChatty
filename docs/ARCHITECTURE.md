@@ -70,7 +70,7 @@ Persistence and data model.
 - Limits: `MAX_CONTEXT_CHARS` (12,000 chars) used when building prompts/tool context.
 
 ### `static/`
-- `index.html` - layout (sidebar history, top bar with health/active-assistant/Config/Logs buttons, chat, composer, Configuration modal, logs modal). Quick-access chips and quick prompt cards were removed; slash commands are available via a datalist in the composer.
+- `index.html` - layout (sidebar history with per-chat token stats, top bar with health/active-assistant/Config/Logs buttons, chat context bar with active chat title/message/token counts and an "Isolated context" badge, chat, composer, Configuration modal, logs modal). Quick-access chips and quick prompt cards were removed; slash commands are available via a datalist in the composer.
 - `app.js` - UI state, calls `/api/*`, renders streaming SSE, investigation cards, logs modal, and cmd confirmation flow.
 - `style.css` - styling.
 
@@ -152,7 +152,7 @@ The client also supports a **forced search mode**: when `search_mode` is not `au
 ```
 
 Notes:
-- The server saves the full `Storage` on config/history changes. (The UI also maintains session stats locally.)
+- The server saves the full `Storage` on config/history changes. The API accepts only the messages supplied by the client for the target conversation; it never pulls messages from other chats, and `conversation_id` is validated against stored chats (no fallback to the active chat). The UI keeps token usage in per-chat buckets, switching chats restores that chat's own counters, and streaming from one chat cannot render into another.
 - `MAX_CONTEXT_CHARS` limits how much tool/user content is injected into prompts.
 - Logs are not persisted. 
 
