@@ -20,7 +20,7 @@ struct Assets;
 #[derive(Clone)]
 pub struct AppState {
     pub client: reqwest::Client,
-    pub ps4_lock: Arc<Mutex<()>>,
+    pub model_lock: Arc<Mutex<()>>,
     pub storage: Arc<Mutex<storage::Storage>>,
     pub logs: Arc<Mutex<Vec<serde_json::Value>>>,
 }
@@ -28,7 +28,7 @@ pub struct AppState {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "ps4_ai=info,tower_http=warn".into()))
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tower_http=warn".into()))
         .init();
 
     let storage = storage::Storage::load().unwrap_or_default();
@@ -37,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
             .timeout(std::time::Duration::from_secs(120))
             .build()?,
-        ps4_lock: Arc::new(Mutex::new(())),
+        model_lock: Arc::new(Mutex::new(())),
         storage: Arc::new(Mutex::new(storage)),
         logs: Arc::new(Mutex::new(Vec::new())),
     };
@@ -65,7 +65,8 @@ async fn main() -> anyhow::Result<()> {
         .fallback(static_handler)
         .with_state(state);
 
-    let port = std::env::var("PS4_AI_PORT")
+    let port = std::env::var("LOCAL_AI_PORT")
+        .or_else(|_| std::env::var("PS4_AI_PORT"))
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(3847u16);
@@ -79,7 +80,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let actual_addr = listener.local_addr()?;
     let url = format!("http://{}", actual_addr);
-    println!("ps4-ai listening on {}", url);
+    println!("IChatty listening on {}", url);
 
     // Open a dedicated app window if possible.
     let url_clone = url.clone();

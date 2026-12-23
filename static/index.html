@@ -45,11 +45,11 @@
           <button class="btn btn-ghost" id="toggleSidebar" title="Toggle sidebar">☰</button>
         </div>
         <div class="topbar-right">
-          <div class="health" id="healthBadge" title="PS4 status">
+          <div class="health" id="healthBadge" title="Local AI status">
             <span class="dot" id="healthDot"></span>
             <span id="healthText">Checking...</span>
           </div>
-          <div class="model-pill" id="modelPill" title="Model detected on PS4">Model: <span id="modelName">-</span></div>
+          <div class="model-pill" id="modelPill" title="Model detected on the local AI server">Model: <span id="modelName">-</span></div>
           <button class="profile-pill" id="activeProfileBtn" title="Edit assistant profile">
             <span class="avatar avatar-sm" id="activeProfileAvatar">◆</span>
             <span id="activeProfileName">Assistant</span>
@@ -72,7 +72,7 @@
           <div class="empty-state" id="emptyState">
             <div class="empty-icon" id="emptyIcon">◆</div>
             <h1 id="emptyTitle">Local Assistant</h1>
-            <p>A local assistant connected to your PS4 with Garlic LLM. Each chat keeps its own context and token counts.</p>
+            <p>A local assistant connected to your local AI server. Each chat keeps its own context and token counts.</p>
           </div>
         </div>
       </section>
@@ -87,7 +87,7 @@
           <textarea id="prompt" class="prompt" rows="1" placeholder="Write a message... (Enter to send, Shift+Enter for a new line)" list="slashCommands"></textarea>
           <button class="btn btn-send" id="sendBtn">Send</button>
         </div>
-        <div class="composer-hint">The PS4 handles one request at a time. Web, URL, and local library contexts are trimmed to 12,000 characters.</div>
+        <div class="composer-hint">The local AI server handles one request at a time. Web, URL, and local library contexts are trimmed to 12,000 characters.</div>
       </footer>
     </main>
   </div>
@@ -119,8 +119,8 @@
         </div>
       </div>
       <div class="modal-body">
-        <label class="field-label">PS4 API URL</label>
-        <input id="ps4Url" class="input" type="text" placeholder="http://192.168.1.9:8080/v1" />
+        <label class="field-label">Local AI API URL</label>
+        <input id="apiUrl" class="input" type="text" placeholder="http://localhost:8080/v1" />
         <label class="field-label" style="margin-top:8px;">Local library path</label>
         <input id="libraryPath" class="input" type="text" placeholder="~/Documents/AI_Library" />
         <label class="field-label" style="margin-top:8px;">Search mode</label>
@@ -179,7 +179,7 @@
       <div class="modal-head">
         <div>
           <div class="modal-title">API Logs</div>
-          <div class="modal-sub">Prompts and requests sent to the PS4 (local)</div>
+          <div class="modal-sub">Prompts and requests sent to the local AI server (local)</div>
         </div>
         <div class="row gap">
           <button class="btn btn-ghost" id="refreshLogsBtn">Refresh</button>

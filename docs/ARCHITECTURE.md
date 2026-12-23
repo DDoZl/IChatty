@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes how IChatty (binary name: `ps4-ai`) is structured and how requests flow through the system.
+This document describes how IChatty (binary name: `ps4-ai`, kept for backward compatibility) is structured and how requests flow through the system. The app works with any OpenAI-compatible local AI server and is not tied to a specific device or model.
 
 ## Overview
 
@@ -8,9 +8,9 @@ This document describes how IChatty (binary name: `ps4-ai`) is structured and ho
 - **Backend**: Axum server (`src/`) that:
   - serves the UI,
   - stores config/history locally,
-  - proxies chat to a PS4-hosted OpenAI-compatible LLM,
+  - proxies chat to a configurable OpenAI-compatible local AI endpoint,
   - runs research tools and produces evidence-tagged context (`[S#]`).
-- **Model backend**: a PS4 Garlic LLM endpoint compatible with `POST /v1/chat/completions` (SSE streaming).
+- **Model backend**: any OpenAI-compatible local AI endpoint supporting `POST /v1/chat/completions` (SSE streaming) and `GET /v1/models`.
 
 ## Modules
 
@@ -20,16 +20,16 @@ This document describes how IChatty (binary name: `ps4-ai`) is structured and ho
 - Defines routes (`/api/config`, `/api/chat`, `/api/investigate`, tool endpoints, history, logs).
 - Holds shared `AppState`:
   - `client: reqwest::Client` (HTTP client, rustls, browser-like UA).
-  - `ps4_lock: Arc<Mutex<()>>` (serializes access to the PS4; strict queue).
+  - `model_lock: Arc<Mutex<()>>` (serializes access to the local AI server; strict queue).
   - `storage: Arc<Mutex<Storage>>` (config + conversations).
   - `logs: Arc<Mutex<Vec<Value>>>` (in-memory ring buffer, max 200).
-- On startup: loads storage, binds `127.0.0.1:${PS4_AI_PORT:-3847}` (or a random port if busy), prints the URL, and tries to open an app window (Chrome/Chromium/Brave) before falling back to `xdg-open`.
+- On startup: loads storage, binds `127.0.0.1:${LOCAL_AI_PORT:-3847}` (`PS4_AI_PORT` is also accepted for existing installs), prints the URL, and tries to open an app window (Chrome/Chromium/Brave) before falling back to `xdg-open`.
 
 ### `src/api.rs`
 HTTP handlers and the chat orchestration layer.
 
 Key responsibilities:
-- **Config/health**: `get_config`, `set_config`, `health` (checks `GET <ps4_url>/models` with a short timeout).
+- **Config/health**: `get_config`, `set_config`, `health` (checks `GET <api_url>/models` with a short timeout; older configs using `ps4_url` still load).
 - **Tool endpoints**: thin wrappers around `tools::*` (`/api/tools/web|url|arbol|github|wikipedia|arxiv|docs|multi`).
 - **Command endpoints**: `/api/tools/cmd/plan` (returns a plan) and `/api/tools/cmd/exec` (runs locally; cwd is the current conversation's workspace folder if it exists, created via `/create`).
 - **History**: list/get/save/delete conversations and `new_chat`.
@@ -40,9 +40,9 @@ Key responsibilities:
 Important helpers in `api.rs`:
 - `build_chat_body(...)` - builds the OpenAI-style request (`messages`, `stream`, `temperature`, `chat_template_kwargs.enable_thinking`, and optionally `tools`).
 - `tool_definitions()` - OpenAI tool schemas exposed to the model (`web_search`, `github_search`, `wikipedia_search`, `arxiv_search`, `docs_search`, `read_url`, `search_arbol`, `multi_search`, `propose_cmd`).
-- `request_ps4_once(...)` - non-streaming probe used to detect tool calls or lack of tool support.
+- `request_model_once(...)` - non-streaming probe used to detect tool calls or lack of tool support.
 - `execute_tool_call(...)` - dispatches model tool calls to `tools.rs`.
-- `maybe_run_slash_tool(...)` - detects `/web /gh /url /arbol /wiki /arxiv /docs /multi /create` prefixes and runs the tool server-side before calling the PS4.
+- `maybe_run_slash_tool(...)` - detects `/web /gh /url /arbol /wiki /arxiv /docs /multi /create` prefixes and runs the tool server-side before calling the model.
 
 ### `src/tools.rs`
 All research/command primitives and the evidence model.
@@ -63,7 +63,7 @@ All research/command primitives and the evidence model.
 ### `src/storage.rs`
 Persistence and data model.
 
-- `AppConfig`: `ps4_url`, `library_path`, system profiles (`name`, `prompt`, optional `avatar` as emoji, image URL, or small `data:image` URL), `search_mode`, `multi_sources`, `reasoning_mode`.
+- `AppConfig`: `api_url` (legacy `ps4_url` accepted), `library_path`, system profiles (`name`, `prompt`, optional `avatar` as emoji, image URL, or small `data:image` URL), `search_mode`, `multi_sources`, `reasoning_mode`.
 - `Conversation` / `ChatMessage` (messages may include `reasoning` and `tool_context`).
 - `Storage`: loads/saves `storage.json` under the local data dir; ensures an active conversation exists.
 - Helpers: `expand_tilde`, `trim_to_chars` (context limiting), `now_ts`.
@@ -77,18 +77,18 @@ Persistence and data model.
 ## Request flow: chat (`POST /api/chat`, SSE)
 
 1. **Client sends** `{ messages, think, auto_tools, conversation_id?, search_mode? }`.
-2. **Server snapshots config** (PS4 URL, active system prompt, search mode) and logs a request summary.
+2. **Server snapshots config** (local AI API URL, active system prompt, search mode) and logs a request summary.
 3. **Slash-command augmentation (server-side)**: if the latest user message starts with `/web|/gh|/url|/arbol|/wiki|/arxiv|/docs|/multi|/create`, the server runs the tool and appends a `[TOOL CONTEXT]` block to that message (trimmed to `MAX_CONTEXT_CHARS`) and instructs the model to cite `[S#]`. `/create` creates a workspace folder for the current conversation.
    - Special case: `/cmd <...>` returns an SSE response containing a `tool` event (plan) + a short assistant message; it does **not** execute the command.
 4. **Prompt assembly**: builds OpenAI-style `messages` = system prompt + last ~16 messages (trimmed). Content is char-trimmed for safety.
-5. **PS4 lock**: acquires `ps4_lock` so only one PS4 request/stream runs at a time. The lock is held until the SSE stream ends.
+5. **Model lock**: acquires `model_lock` so only one local AI request/stream runs at a time. The lock is held until the SSE stream ends.
 6. **Tool-calling loop (optional, non-stream probe)** when `auto_tools` is true:
    - Sends a non-streaming request with `tools` and `tool_choice=auto`.
    - Tool names offered to the model are filtered by the configured `search_mode` (see `api.rs::allowed_tool_names`).
    - If the model returns `tool_calls`: executes each tool, emits `tool`/`meta` SSE events, appends tool results as `role:"tool"` messages, and loops (max 2 rounds).
    - If the model returns a normal final answer: emits it as `reasoning`/`delta`/`done` and ends.
-   - If the PS4 rejects tools / doesn't support them: falls back to direct streaming.
-7. **Final streaming**: `POST <ps4_url>/chat/completions` with `stream: true`; forwards PS4 SSE deltas as `reasoning`/`delta`/`usage`/`done` events. Handles `[DONE]`.
+   - If the server rejects tools / doesn't support them: falls back to direct streaming.
+7. **Final streaming**: `POST <api_url>/chat/completions` with `stream: true`; forwards model SSE deltas as `reasoning`/`delta`/`usage`/`done` events. Handles `[DONE]`.
 
 The client also supports a **forced search mode**: when `search_mode` is not `auto` and the user didn't type a slash command, the UI may call `/api/investigate` first, then send the enriched prompt to `/api/chat`.
 
@@ -129,7 +129,7 @@ The client also supports a **forced search mode**: when `search_mode` is not `au
 ```json
 {
   "config": {
-    "ps4_url": "http://192.168.1.9:8080/v1",
+    "ps4_url": "http://localhost:8080/v1",
     "library_path": "~/Documents/AI_Library",
     "system_profile": "Precise Coding",
     "system_profiles": [{ "name": "...", "prompt": "..." }],
@@ -158,7 +158,7 @@ Notes:
 
 ## Design choices / constraints
 
-- **Single PS4 lock**: avoids overloading a single PS4 model instance.
+- **Single model lock**: avoids overloading a single local AI model instance.
 - **Local-first**: binds to localhost, stores data locally, no external DB.
 - **Evidence-first**: tools return extracts/snippets and the model is prompted to cite `[S#]`.
 - **Safe-ish cmd**: plan/confirm/execute split, timeout, bounded output (still inherently risky).

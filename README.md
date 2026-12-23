@@ -1,14 +1,14 @@
-# IChatty (ps4-ai)
+# IChatty
 
-IChatty is a small, local chat UI for a PlayStation 4-hosted OpenAI-compatible LLM (project nickname: **Garlic LLM**).  
+IChatty is a small, local chat UI for any OpenAI-compatible local AI model or server.  
 It was 100% vibecoded with heavy supervision, and this repo now includes docs so friends can collaborate safely.
 
-The app is a native Rust binary (Axum) that serves an embedded web UI, proxies chat requests to the PS4, and adds tool-augmented research (web/GitHub/Wikipedia/arXiv/docs/local files) with evidence citations.
+The app is a native Rust binary (Axum) that serves an embedded web UI, proxies chat requests to a configurable local AI endpoint, and adds tool-augmented research (web/GitHub/Wikipedia/arXiv/docs/local files) with evidence citations.
 
 ## Features
 
 - **Chat UI** served locally (embedded static assets, no Node build step).
-- **PS4 LLM proxy** via OpenAI-compatible `POST /v1/chat/completions`.
+- **Local AI proxy** via OpenAI-compatible `POST /v1/chat/completions` (works with any compatible local model server).
 - **SSE streaming** of model output to the browser.
 - **Tool-augmented research** with evidence sources labeled `[S1]`, `[S2]`, etc.
   - Built-in tools (slash commands): `/web`, `/gh`, `/wiki`, `/arxiv`, `/docs`, `/url`, `/arbol`, `/multi`, `/cmd` (plan only), `/create`.
@@ -18,7 +18,7 @@ The app is a native Rust binary (Axum) that serves an embedded web UI, proxies c
 - **Command planning/execution with confirmation** (`/cmd` plans; execution happens only after an explicit UI action).
 - **Conversation history** stored locally (create/list/load/delete), with isolated context: each chat sends only its own messages to the model, and token counters are tracked per chat and reset on switch.
 - **Assistant profiles** (name, system prompt, and photo/emoji; editable in the UI, persisted locally, shown beside assistant messages).
-- **Basic observability**: health check, per-chat token stats (from PS4 usage), a chat context bar showing the active chat's title/message/token counts, and an in-memory API log split by chat.
+- **Basic observability**: health check, per-chat token stats (from model usage), a chat context bar showing the active chat's title/message/token counts, and an in-memory API log split by chat.
 
 ## Architecture (high level)
 
@@ -38,10 +38,10 @@ The app is a native Rust binary (Axum) that serves an embedded web UI, proxies c
                |                                +----------------+  +------------------+
                | OpenAI-compatible JSON/SSE
                v
-    +-------------------------------+
-    |  PS4 Garlic LLM (OpenAI API)  |
-    |  e.g. http://PS4:8080/v1      |
-    +-------------------------------+
+    +---------------------------------------------+
+    |  Local AI server (OpenAI-compatible API)    |
+    |  e.g. http://localhost:8080/v1              |
+    +---------------------------------------------+
 ```
 
 ## Quick start
@@ -49,7 +49,7 @@ The app is a native Rust binary (Axum) that serves an embedded web UI, proxies c
 ### Prerequisites
 
 - Rust toolchain (stable) with `cargo`.
-- A reachable PS4 running the OpenAI-compatible Garlic LLM server.
+- A reachable OpenAI-compatible local AI server (`POST /v1/chat/completions` and `GET /v1/models`).
 - Linux desktop is the primary target (the app tries to open a Chrome/Chromium app window; falls back to `xdg-open`).
 
 ### Run (dev)
@@ -63,7 +63,7 @@ The server binds to `127.0.0.1:3847` by default. If that port is taken, it picks
 Optional port override:
 
 ```bash
-PS4_AI_PORT=3847 cargo run
+LOCAL_AI_PORT=3847 cargo run
 ```
 
 ### Build (release)
@@ -77,7 +77,7 @@ cargo build --release
 
 You can configure the app from the UI (Configuration modal) or by editing the stored config file.
 
-- **PS4 API URL**: OpenAI-compatible base URL, default `http://192.168.1.9:8080/v1`.
+- **Local AI API URL**: OpenAI-compatible base URL, default `http://localhost:8080/v1`. Point it at any local or self-hosted compatible server.
 - **Library path** (for `/arbol`): default `~/Documents/AI_Library`.
 - **Assistants**: selectable/editable profiles with a custom name, system prompt, and photo (upload a local image, an image URL, or an emoji). Uploaded photos are resized to 128×128 JPEG and stored in the local config. The active assistant's name and avatar appear in the top bar, sidebar, and message headers.
 - **Search mode**: `auto`, `web`, `github`, `wikipedia`, `arxiv`, `docs`, `arbol`, `multi`.
@@ -90,11 +90,11 @@ Configuration and history are persisted to:
 ~/.local/share/ps4-ai/storage.json
 ```
 
-(Resolved via `dirs::data_local_dir()`; on Linux this is typically `~/.local/share`.)
+(The directory name `ps4-ai` and the binary name are kept for backward compatibility with existing installs; the app itself is backend-agnostic. Resolved via `dirs::data_local_dir()`, typically `~/.local/share` on Linux.)
 
 ## How to use
 
-- Type a normal message to chat with the PS4 model.
+- Type a normal message to chat with the configured local AI model.
 - Use slash commands to force a tool:
   - `/web <query>` - DuckDuckGo search + reads top sources.
   - `/gh <query>` - GitHub repo search + README excerpts.
@@ -105,7 +105,7 @@ Configuration and history are persisted to:
   - `/arbol <query>` - search local `.md/.txt` library.
   - `/multi <query>` - combine multiple sources.
   - `/cmd <command>` - **plan** a local shell command (does not execute). The UI shows a confirmation step; only then is `/api/tools/cmd/exec` called.
-  - `/create` - create a workspace folder for the current chat. Commands executed via `/api/tools/cmd/exec` then run with that folder as the working directory (e.g. `python3 hola.py` runs inside the folder).
+  - `/create` - create a workspace folder for the current chat. Commands executed via `/api/tools/cmd/exec` then run with that folder as the working directory (e.g. `python3 script.py` runs inside the folder).
 
 The assistant is instructed to answer using tool evidence and cite sources as `[S1]`, `[S2]`, etc.
 
@@ -120,7 +120,7 @@ The assistant is instructed to answer using tool evidence and cite sources as `[
   - The server plans commands separately (`/api/tools/cmd/plan`) and executes only on `/api/tools/cmd/exec`.
   - The UI is meant to require explicit confirmation before execution. Do not bypass this.
   - Never run untrusted commands. Review every command before confirming.
-- The PS4 URL and tool fetchers make network requests. Only point the app at a PS4/server you trust.
+- The configured API URL and tool fetchers make network requests. Only point the app at a server you trust.
 - There is no authentication; the server listens on localhost only. Do not expose it to untrusted networks.
 
 ## Development

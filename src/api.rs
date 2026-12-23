@@ -19,7 +19,9 @@ use std::{convert::Infallible, time::Duration};
 
 #[derive(Debug, Deserialize)]
 pub struct ConfigUpdate {
-    pub ps4_url: Option<String>,
+    /// Local AI API base URL. Clients may send either `api_url` or the legacy `ps4_url`.
+    #[serde(alias = "ps4_url")]
+    pub api_url: Option<String>,
     pub library_path: Option<String>,
     pub system_profile: Option<String>,
     pub system_profiles: Option<Vec<storage::SystemProfile>>,
@@ -38,10 +40,10 @@ pub async fn get_config(State(state): State<AppState>) -> impl IntoResponse {
 
 pub async fn set_config(State(state): State<AppState>, Json(payload): Json<ConfigUpdate>) -> impl IntoResponse {
     let mut st = state.storage.lock().await;
-    if let Some(url) = payload.ps4_url {
+    if let Some(url) = payload.api_url {
         let u = url.trim().trim_end_matches('/').to_string();
         if !u.is_empty() {
-            st.config.ps4_url = u;
+            st.config.api_url = u;
         }
     }
     if let Some(path) = payload.library_path {
@@ -104,12 +106,12 @@ pub async fn set_config(State(state): State<AppState>, Json(payload): Json<Confi
 }
 
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    let (ps4_url, busy) = {
+    let (api_url, busy) = {
         let st = state.storage.lock().await;
-        let busy = state.ps4_lock.try_lock().is_err();
-        (st.config.ps4_url.clone(), busy)
+        let busy = state.model_lock.try_lock().is_err();
+        (st.config.api_url.clone(), busy)
     };
-    let url = format!("{}/models", ps4_url.trim_end_matches('/'));
+    let url = format!("{}/models", api_url.trim_end_matches('/'));
     let start = std::time::Instant::now();
     let resp = state.client.get(&url).timeout(Duration::from_secs(3)).send().await;
     let latency_ms = start.elapsed().as_millis();
@@ -128,7 +130,7 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
                 "status": if busy { "busy" } else { "ready" },
                 "busy": busy,
                 "latency_ms": latency_ms,
-                "ps4_url": ps4_url,
+                "api_url": api_url,
                 "model": model,
             })).into_response()
         }
@@ -137,7 +139,7 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
             "status": "error",
             "busy": busy,
             "latency_ms": latency_ms,
-            "ps4_url": ps4_url,
+            "api_url": api_url,
             "error": format!("HTTP {}", r.status()),
         })).into_response(),
         Err(e) => Json(json!({
@@ -145,7 +147,7 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
             "status": "offline",
             "busy": busy,
             "latency_ms": latency_ms,
-            "ps4_url": ps4_url,
+            "api_url": api_url,
             "error": e.to_string(),
         })).into_response(),
     }
@@ -414,7 +416,7 @@ pub struct CmdExecReq {
 }
 
 pub async fn tool_cmd_exec(State(state): State<AppState>, Json(payload): Json<CmdExecReq>) -> impl IntoResponse {
-    // No PS4 lock here; command runs locally. The result may be sent to PS4 later by /chat.
+    // No model lock here; command runs locally. The result may be sent to the model later by /chat.
     // If the conversation has a workspace folder (created via /create), run the command from
     // that folder so files created there can be executed directly.
     let cwd = {
@@ -495,7 +497,7 @@ pub async fn new_chat(State(state): State<AppState>) -> impl IntoResponse {
     Json(json!({"ok": true, "conversation": conv}))
 }
 
-// ---------- Chat / PS4 proxy ----------
+// ---------- Chat / local AI proxy ----------
 
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
@@ -547,7 +549,7 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
             .into_response();
     }
 
-    let ps4_url = config.ps4_url.trim_end_matches('/').to_string();
+    let api_url = config.api_url.trim_end_matches('/').to_string();
     let system_prompt = config.active_prompt();
     let search_mode = payload.search_mode.clone().unwrap_or_else(|| config.search_mode.clone());
     // Reasoning mode: "on" forces thinking on, "off" forces it off, "auto" uses the client flag.
@@ -557,11 +559,11 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
         _ => payload.think,
     };
 
-    push_log(&state, json!({"ts": now_ts(), "kind":"chat_request", "chat_id": conv_id.clone().unwrap_or_default(), "ps4_url": ps4_url, "think": think, "auto_tools": payload.auto_tools, "search_mode": search_mode.clone(), "messages": payload.messages.len(), "last_user": payload.messages.iter().rev().find(|m| m.role=="user").map(|m| trim_to_chars(&m.content, 800)).unwrap_or_default()})).await;
+    push_log(&state, json!({"ts": now_ts(), "kind":"chat_request", "chat_id": conv_id.clone().unwrap_or_default(), "api_url": api_url, "think": think, "auto_tools": payload.auto_tools, "search_mode": search_mode.clone(), "messages": payload.messages.len(), "last_user": payload.messages.iter().rev().find(|m| m.role=="user").map(|m| trim_to_chars(&m.content, 800)).unwrap_or_default()})).await;
 
-    // Build messages for PS4 (OpenAI format). Keep same system prefix for cache.
-    let mut ps4_messages: Vec<Value> = Vec::new();
-    ps4_messages.push(json!({"role": "system", "content": system_prompt}));
+    // Build messages for the local AI model (OpenAI format). Keep same system prefix for cache.
+    let mut model_messages: Vec<Value> = Vec::new();
+    model_messages.push(json!({"role": "system", "content": system_prompt}));
 
     // Apply slash-command tool augmentation on the latest user message.
     let mut messages = payload.messages.clone();
@@ -608,11 +610,11 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
             _ => "user",
         };
         let content = trim_to_chars(&m.content, MAX_CONTEXT_CHARS);
-        ps4_messages.push(json!({"role": role, "content": content}));
+        model_messages.push(json!({"role": role, "content": content}));
     }
 
-    // Acquire PS4 lock (strict queue). We hold it for the duration of the streaming response.
-    let permit = state.ps4_lock.clone().lock_owned().await;
+    // Acquire the model lock (strict queue). We hold it for the duration of the streaming response.
+    let permit = state.model_lock.clone().lock_owned().await;
 
     // Spawned stream that performs the request and forwards SSE.
     let client = state.client.clone();
@@ -620,27 +622,27 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
     let auto_tools = payload.auto_tools;
 
     let stream = async_stream::stream! {
-        yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"thinking","message":"Thinking / queued for PS4..."})));
+        yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"thinking","message":"Thinking / queued for the local AI..."})));
         if let Some(note) = tool_context_note {
             yield Ok::<Event, Infallible>(sse_event("meta", json!({"note": note})));
         }
         // Hold permit until stream ends
         let _permit = permit;
-        yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"thinking","message":"Generating response (PS4)..."})));
+        yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"thinking","message":"Generating response (local AI)..."})));
 
         // Tool-calling loop (non-stream detection) then final stream.
-        let mut working_messages = ps4_messages.clone();
+        let mut working_messages = model_messages.clone();
         let mut tool_round = 0usize;
         let max_tool_rounds = 2usize;
 
         // log outgoing payload summary
-        push_log(&state, json!({"ts": now_ts(), "kind":"ps4_request", "chat_id": conv_id.clone().unwrap_or_default(), "url": format!("{}/chat/completions", ps4_url), "think": think, "auto_tools": auto_tools, "messages": working_messages.iter().map(|m| json!({"role": m.get("role"), "content_preview": m.get("content").and_then(|c| c.as_str()).map(|t| trim_to_chars(t, 400)).unwrap_or_default()})).collect::<Vec<_>>()})).await;
+        push_log(&state, json!({"ts": now_ts(), "kind":"model_request", "chat_id": conv_id.clone().unwrap_or_default(), "url": format!("{}/chat/completions", api_url), "think": think, "auto_tools": auto_tools, "messages": working_messages.iter().map(|m| json!({"role": m.get("role"), "content_preview": m.get("content").and_then(|c| c.as_str()).map(|t| trim_to_chars(t, 400)).unwrap_or_default()})).collect::<Vec<_>>()})).await;
 
         if auto_tools {
             loop {
                 if tool_round >= max_tool_rounds { break; }
                 yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"thinking","message": if tool_round == 0 { "Thinking..." } else { "Analyzing tool results..." }})));
-                match request_ps4_once(&client, &ps4_url, &working_messages, think, false, true).await {
+                match request_model_once(&client, &api_url, &working_messages, think, false, true).await {
                     Ok(OneShot::ToolCalls { tool_calls, assistant_content, reasoning }) => {
                         tool_round += 1;
                         // Filter tool calls according to the active search mode.
@@ -725,18 +727,18 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
 
         // Final streaming request
         let body = build_chat_body(&working_messages, think, true, false);
-        let endpoint = format!("{}/chat/completions", ps4_url.trim_end_matches('/'));
+        let endpoint = format!("{}/chat/completions", api_url.trim_end_matches('/'));
         let resp = match client.post(&endpoint).json(&body).send().await {
             Ok(r) => r,
             Err(e) => {
-                yield Ok::<Event, Infallible>(sse_event("error", json!({"message": format!("Could not connect to PS4: {}", e)})));
+                yield Ok::<Event, Infallible>(sse_event("error", json!({"message": format!("Could not connect to the local AI server: {}", e)})));
                 return;
             }
         };
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            yield Ok::<Event, Infallible>(sse_event("error", json!({"message": format!("PS4 error ({}): {}", status, trim_to_chars(&text, 1000))})));
+            yield Ok::<Event, Infallible>(sse_event("error", json!({"message": format!("Local AI error ({}): {}", status, trim_to_chars(&text, 1000))})));
             return;
         }
 
@@ -870,15 +872,15 @@ enum OneShot {
     NoToolSupport,
 }
 
-async fn request_ps4_once(
+async fn request_model_once(
     client: &reqwest::Client,
-    ps4_url: &str,
+    api_url: &str,
     messages: &[Value],
     think: bool,
     stream: bool,
     include_tools: bool,
 ) -> Result<OneShot, String> {
-    let endpoint = format!("{}/chat/completions", ps4_url.trim_end_matches('/'));
+    let endpoint = format!("{}/chat/completions", api_url.trim_end_matches('/'));
     let body = build_chat_body(messages, think, stream, include_tools);
     let resp = client.post(&endpoint).json(&body).send().await.map_err(|e| e.to_string())?;
     let status = resp.status();

@@ -115,7 +115,7 @@ When `POST /api/chat` runs the auto tool loop, it advertises these tool names to
 - `multi_search` -> `tools::tool_multi`
 - `propose_cmd` -> returns a command plan (no execution)
 
-The PS4 model must support OpenAI-compatible tool calls; otherwise the server falls back to normal streaming.
+The local AI model must support OpenAI-compatible tool calls; otherwise the server falls back to normal streaming.
 
 Allowed tool names are filtered by the configured `search_mode` (see `api.rs::allowed_tool_names`); in `auto` mode all tools are advertised.
 
@@ -155,7 +155,7 @@ Adding a tool usually touches several places. Use this checklist:
 - Be explicit about uncertainty; return `ok: false` with a clear `error` when appropriate.
 - Never execute dangerous actions without a confirmation path.
 - Avoid logging secrets; keep `/api/logs` metadata minimal.
-- Respect size limits (`MAX_CONTEXT_CHARS`) to protect the PS4 context window. 
+- Respect size limits (`MAX_CONTEXT_CHARS`) to protect the local AI model's context window.
 
 ## Manual verification tips
 

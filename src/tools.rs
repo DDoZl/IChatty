@@ -702,7 +702,7 @@ pub async fn tool_wikipedia(client: &reqwest::Client, query: &str) -> ToolRespon
 
 async fn search_wikipedia(client: &reqwest::Client, query: &str, lang: &str) -> Result<Vec<(String, String, String)>> {
     let search_url = format!("https://{}.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&utf8=1&format=json&srlimit=3", lang, urlencoding::encode(query));
-    let resp = client.get(&search_url).header("User-Agent", "ps4-ai/0.1").send().await.context("Could not query Wikipedia")?;
+    let resp = client.get(&search_url).header("User-Agent", "IChatty/0.1").send().await.context("Could not query Wikipedia")?;
     let v: serde_json::Value = resp.json().await.context("Invalid Wikipedia JSON")?;
     let mut out = Vec::new();
     if let Some(arr) = v.get("query").and_then(|q| q.get("search")).and_then(|s| s.as_array()) {
@@ -713,7 +713,7 @@ async fn search_wikipedia(client: &reqwest::Client, query: &str, lang: &str) -> 
             // fetch extract
             let extract_url = format!("https://{}.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&redirects=1&format=json&titles={}", lang, urlencoding::encode(&title));
             let mut extract = String::new();
-            if let Ok(r) = client.get(&extract_url).header("User-Agent", "ps4-ai/0.1").send().await {
+            if let Ok(r) = client.get(&extract_url).header("User-Agent", "IChatty/0.1").send().await {
                 if let Ok(ev) = r.json::<serde_json::Value>().await {
                     if let Some(pages) = ev.get("query").and_then(|q| q.get("pages")).and_then(|p| p.as_object()) {
                         for (_k, page) in pages.iter() {
@@ -754,7 +754,7 @@ pub async fn tool_arxiv(client: &reqwest::Client, query: &str) -> ToolResponse {
         return ToolResponse { ok: false, tool: "arxiv".into(), query: q.into(), context: String::new(), items: vec![], sources: vec![], error: Some("Empty query".into()) };
     }
     let url = format!("https://export.arxiv.org/api/query?search_query=all:{}&start=0&max_results=4", urlencoding::encode(q));
-    let resp = match client.get(&url).header("User-Agent", "ps4-ai/0.1").send().await {
+    let resp = match client.get(&url).header("User-Agent", "IChatty/0.1").send().await {
         Ok(r) => r,
         Err(e) => return ToolResponse { ok:false, tool:"arxiv".into(), query:q.into(), context:String::new(), items:vec![], sources:vec![], error: Some(format!("Could not query arXiv: {e}")) },
     };
@@ -970,7 +970,7 @@ pub async fn search_github_repos(client: &reqwest::Client, query: &str) -> Resul
     let resp = client
         .get(&url)
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "ps4-ai")
+        .header("User-Agent", "IChatty")
         .send()
         .await
         .context("Could not query GitHub")?;
@@ -1029,7 +1029,7 @@ pub async fn fetch_github_readme(client: &reqwest::Client, full_name: &str) -> R
         format!("https://raw.githubusercontent.com/{}/HEAD/README.txt", full_name),
     ];
     for url in candidates {
-        let resp = client.get(&url).header("User-Agent", "ps4-ai").send().await;
+        let resp = client.get(&url).header("User-Agent", "IChatty").send().await;
         if let Ok(r) = resp {
             if r.status().is_success() {
                 let text = r.text().await.unwrap_or_default();

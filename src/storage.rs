@@ -3,13 +3,16 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
-pub const DEFAULT_PS4_URL: &str = "http://192.168.1.9:8080/v1";
+/// Default base URL for an OpenAI-compatible local AI server.
+pub const DEFAULT_API_URL: &str = "http://localhost:8080/v1";
 pub const DEFAULT_LIBRARY_PATH: &str = "~/Documents/AI_Library";
 pub const MAX_CONTEXT_CHARS: usize = 12_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
-    pub ps4_url: String,
+    /// Local AI API base URL. Legacy `ps4_url` is accepted when loading older configs.
+    #[serde(alias = "ps4_url")]
+    pub api_url: String,
     pub library_path: String,
     pub system_profile: String,
     pub system_profiles: Vec<SystemProfile>,
@@ -40,7 +43,7 @@ pub struct SystemProfile {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            ps4_url: DEFAULT_PS4_URL.to_string(),
+            api_url: DEFAULT_API_URL.to_string(),
             library_path: DEFAULT_LIBRARY_PATH.to_string(),
             system_profile: "Coding".to_string(),
             system_profiles: vec![

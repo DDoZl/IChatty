@@ -290,14 +290,14 @@
       const code = esc(b.code);
       return `<div class="code-block" data-code="${encodeURIComponent(b.code)}">` +
         `<div class="code-head"><span class="code-lang">${lang}</span>` +
-        `<button class="copy-btn" onclick="window.ps4CopyCode(this)">Copy code</button></div>` +
+        `<button class="copy-btn" onclick="window.copyCode(this)">Copy code</button></div>` +
         `<pre><code>${code}</code></pre></div>`;
     });
 
     return s;
   }
 
-  window.ps4CopyCode = async (btn) => {
+  window.copyCode = async (btn) => {
     try {
       const wrap = btn.closest('.code-block');
       const code = decodeURIComponent(wrap.getAttribute('data-code') || '');
@@ -334,7 +334,7 @@
     const data = await api('/api/config');
     state.config = data.config;
     state.activeId = data.active_conversation_id || state.activeId;
-    $('ps4Url').value = state.config.ps4_url || '';
+    $('apiUrl').value = state.config.api_url || '';
     $('libraryPath').value = state.config.library_path || '';
     state.searchMode = state.config.search_mode || 'auto';
     const sm = $('searchMode'); if (sm) sm.value = state.searchMode;
@@ -366,7 +366,7 @@
       let extra = '';
       if (h.latency_ms != null && h.ok) extra = ` · ${h.latency_ms}ms`;
       $('healthText').textContent = label + extra;
-      $('healthBadge').title = h.error ? `${label}: ${h.error}` : `PS4 ${label}`;
+      $('healthBadge').title = h.error ? `${label}: ${h.error}` : `Local AI ${label}`;
       if (h.model) {
         state.lastModel = h.model;
         const m = $('modelName'); if (m) m.textContent = h.model;
@@ -535,7 +535,7 @@
         <div class="empty-state" id="emptyState">
           <div class="empty-icon" id="emptyIcon">${avatarContent(p && p.avatar, name)}</div>
           <h1 id="emptyTitle">${esc(name)}</h1>
-          <p>A local assistant connected to your PS4 with Garlic LLM. Each chat keeps its own context and token counts.</p>
+          <p>A local assistant connected to your local AI server. Each chat keeps its own context and token counts.</p>
         </div>`;
       updateChatBar();
       return;
@@ -748,7 +748,7 @@
         res.stderr || '(empty)',
       ].join('\n');
 
-      // Add a user message with result and ask model to analyze by sending to PS4
+      // Add a user message with result and ask the model to analyze it
       state.messages.push({ role: 'user', content: `[Local command result]\n${out}\n\nAnalyze this result briefly.` });
       renderMessages();
       await persistActiveConversation();
@@ -856,7 +856,7 @@
     const slash = parseSlash(text);
     if (slash) {
       if (slash.cmd === 'cmd') {
-        // Show plan card directly (no PS4 call needed)
+        // Show plan card directly (no model call needed)
         try {
           const planRes = await api('/api/tools/cmd/plan', { method: 'POST', body: JSON.stringify({ command: slash.arg }) });
           state.messages.push({ role: 'assistant', content: 'I prepared a command. Confirm it before running it.', cmdPlan: planRes });
@@ -869,7 +869,7 @@
         return;
       }
 
-      // For slash tools: run LIVE investigation, then send enriched message to PS4.
+      // For slash tools: run LIVE investigation, then send the enriched message to the model.
       setGenerating(true);
       const invMsg = { role: 'assistant', content: '', investigation: { kind: slash.cmd, query: slash.arg, status: 'Starting...', steps: [], sources: [], items: [] } };
       state.messages.push(invMsg);
@@ -929,7 +929,7 @@
     renderMessages();
 
     setGenerating(true);
-    setStatus('Contacting the PS4...');
+    setStatus('Contacting the local AI server...');
     state.abortController = new AbortController();
 
     let gotAny = false;
@@ -952,7 +952,7 @@
         throw new Error(txt || `HTTP ${res.status}`);
       }
 
-      setStatus('Waiting for the PS4 response...', 'thinking');
+      setStatus('Waiting for the local AI response...', 'thinking');
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -1132,8 +1132,8 @@
     });
 
     // Config field bindings
-    $('ps4Url').addEventListener('change', async () => {
-      try { await saveConfig({ ps4_url: $('ps4Url').value.trim() }); refreshHealth(); } catch {}
+    $('apiUrl').addEventListener('change', async () => {
+      try { await saveConfig({ api_url: $('apiUrl').value.trim() }); refreshHealth(); } catch {}
     });
     $('libraryPath').addEventListener('change', async () => {
       try { await saveConfig({ library_path: $('libraryPath').value.trim() }); } catch {}
