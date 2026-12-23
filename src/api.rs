@@ -1,0 +1,907 @@
+use crate::{
+    storage::{self, now_ts, trim_to_chars, Conversation, MAX_CONTEXT_CHARS},
+    tools, AppState,
+};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    Json,
+};
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{convert::Infallible, time::Duration};
+
+
+#[derive(Debug, Deserialize)]
+pub struct ConfigUpdate {
+    pub ps4_url: Option<String>,
+    pub library_path: Option<String>,
+    pub system_profile: Option<String>,
+    pub system_profiles: Option<Vec<storage::SystemProfile>>,
+    pub search_mode: Option<String>,
+    pub multi_sources: Option<Vec<String>>,
+}
+
+pub async fn get_config(State(state): State<AppState>) -> impl IntoResponse {
+    let st = state.storage.lock().await;
+    Json(json!({
+        "config": st.config,
+        "active_conversation_id": st.active_conversation_id,
+    }))
+}
+
+pub async fn set_config(State(state): State<AppState>, Json(payload): Json<ConfigUpdate>) -> impl IntoResponse {
+    let mut st = state.storage.lock().await;
+    if let Some(url) = payload.ps4_url {
+        let u = url.trim().trim_end_matches('/').to_string();
+        if !u.is_empty() {
+            st.config.ps4_url = u;
+        }
+    }
+    if let Some(path) = payload.library_path {
+        let p = path.trim().to_string();
+        if !p.is_empty() {
+            st.config.library_path = p;
+        }
+    }
+    if let Some(profile) = payload.system_profile {
+        st.config.system_profile = profile;
+    }
+    if let Some(profiles) = payload.system_profiles {
+        if !profiles.is_empty() {
+            // keep prompts short-ish but don't hard fail; just accept
+            st.config.system_profiles = profiles
+                .into_iter()
+                .map(|mut p| {
+                    p.name = p.name.trim().to_string();
+                    p.prompt = p.prompt.trim().to_string();
+                    p
+                })
+                .filter(|p| !p.name.is_empty() && !p.prompt.is_empty())
+                .collect();
+            if st.config.system_profiles.is_empty() {
+                st.config.system_profiles = storage::AppConfig::default().system_profiles;
+            }
+            if !st.config.system_profiles.iter().any(|p| p.name == st.config.system_profile) {
+                st.config.system_profile = st.config.system_profiles[0].name.clone();
+            }
+        }
+    }
+    if let Some(mode) = payload.search_mode {
+        let m = mode.trim().to_lowercase();
+        if ["auto","web","github","wikipedia","arxiv","docs","arbol","multi"].contains(&m.as_str()) {
+            st.config.search_mode = m;
+        }
+    }
+    if let Some(ms) = payload.multi_sources {
+        let cleaned: Vec<String> = ms.into_iter().map(|x| x.trim().to_lowercase()).filter(|x| ["web","github","wikipedia","arxiv","docs","arbol"].contains(&x.as_str())).collect();
+        if !cleaned.is_empty() { st.config.multi_sources = cleaned; }
+    }
+    if let Err(e) = st.save() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": e.to_string()}))).into_response();
+    }
+    Json(json!({"ok": true, "config": st.config})).into_response()
+}
+
+pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    let (ps4_url, busy) = {
+        let st = state.storage.lock().await;
+        let busy = state.ps4_lock.try_lock().is_err();
+        (st.config.ps4_url.clone(), busy)
+    };
+    let url = format!("{}/models", ps4_url.trim_end_matches('/'));
+    let start = std::time::Instant::now();
+    let resp = state.client.get(&url).timeout(Duration::from_secs(3)).send().await;
+    let latency_ms = start.elapsed().as_millis();
+    match resp {
+        Ok(r) if r.status().is_success() => {
+            let body: Value = r.json().await.unwrap_or(json!({}));
+            let model = body.get("data")
+                .and_then(|d| d.as_array())
+                .and_then(|a| a.first())
+                .and_then(|m| m.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            Json(json!({
+                "ok": true,
+                "status": if busy { "busy" } else { "ready" },
+                "busy": busy,
+                "latency_ms": latency_ms,
+                "ps4_url": ps4_url,
+                "model": model,
+            })).into_response()
+        }
+        Ok(r) => Json(json!({
+            "ok": false,
+            "status": "error",
+            "busy": busy,
+            "latency_ms": latency_ms,
+            "ps4_url": ps4_url,
+            "error": format!("HTTP {}", r.status()),
+        })).into_response(),
+        Err(e) => Json(json!({
+            "ok": false,
+            "status": "offline",
+            "busy": busy,
+            "latency_ms": latency_ms,
+            "ps4_url": ps4_url,
+            "error": e.to_string(),
+        })).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ToolQuery {
+    pub query: String,
+    #[serde(default)]
+    pub library_path: Option<String>,
+}
+
+pub async fn tool_web(State(state): State<AppState>, Json(payload): Json<ToolQuery>) -> impl IntoResponse {
+    let res = tools::tool_web(&state.client, &payload.query).await;
+    Json(res)
+}
+
+pub async fn tool_url(State(state): State<AppState>, Json(payload): Json<ToolQuery>) -> impl IntoResponse {
+    let res = tools::tool_url(&state.client, &payload.query).await;
+    Json(res)
+}
+
+pub async fn tool_arbol(State(state): State<AppState>, Json(payload): Json<ToolQuery>) -> impl IntoResponse {
+    let lib = if let Some(p) = payload.library_path {
+        p
+    } else {
+        let st = state.storage.lock().await;
+        st.config.library_path.clone()
+    };
+    let res = tools::tool_arbol(&lib, &payload.query).await;
+    Json(res)
+}
+
+pub async fn tool_github(State(state): State<AppState>, Json(payload): Json<ToolQuery>) -> impl IntoResponse {
+    let res = tools::tool_github(&state.client, &payload.query).await;
+    Json(res)
+}
+
+pub async fn tool_wikipedia(State(state): State<AppState>, Json(payload): Json<ToolQuery>) -> impl IntoResponse {
+    let res = tools::tool_wikipedia(&state.client, &payload.query).await;
+    Json(res)
+}
+
+pub async fn tool_arxiv(State(state): State<AppState>, Json(payload): Json<ToolQuery>) -> impl IntoResponse {
+    let res = tools::tool_arxiv(&state.client, &payload.query).await;
+    Json(res)
+}
+
+pub async fn tool_docs(State(state): State<AppState>, Json(payload): Json<ToolQuery>) -> impl IntoResponse {
+    let res = tools::tool_docs(&state.client, &payload.query).await;
+    Json(res)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MultiQuery {
+    pub query: String,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub library_path: Option<String>,
+}
+
+pub async fn tool_multi(State(state): State<AppState>, Json(payload): Json<MultiQuery>) -> impl IntoResponse {
+    let lib = if let Some(p) = payload.library_path { p } else { let st = state.storage.lock().await; st.config.library_path.clone() };
+    let sources = if payload.sources.is_empty() {
+        let st = state.storage.lock().await; st.config.multi_sources.clone()
+    } else { payload.sources };
+    let res = tools::tool_multi(&state.client, &lib, &payload.query, &sources).await;
+    Json(res)
+}
+
+pub async fn get_logs(State(state): State<AppState>) -> impl IntoResponse {
+    let logs = state.logs.lock().await;
+    Json(json!({"ok": true, "items": logs.clone()}))
+}
+
+pub async fn clear_logs(State(state): State<AppState>) -> impl IntoResponse {
+    let mut logs = state.logs.lock().await;
+    logs.clear();
+    Json(json!({"ok": true}))
+}
+
+pub async fn push_log(state: &AppState, entry: Value) {
+    let mut logs = state.logs.lock().await;
+    logs.push(entry);
+    if logs.len() > 200 {
+        let drop_n = logs.len() - 200;
+        logs.drain(0..drop_n);
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InvestigateReq {
+    pub kind: String, // web | github | url | arbol
+    pub query: String,
+    #[serde(default)]
+    pub library_path: Option<String>,
+}
+
+pub async fn investigate(State(state): State<AppState>, Json(payload): Json<InvestigateReq>) -> Response {
+    let client = state.client.clone();
+    let library_path = if let Some(p) = payload.library_path.clone() { p } else { let st = state.storage.lock().await; st.config.library_path.clone() };
+    let kind = payload.kind.clone();
+    let query = payload.query.clone();
+    let multi_sources_cfg = { let st = state.storage.lock().await; st.config.multi_sources.clone() };
+
+    let stream = async_stream::stream! {
+        let q = query.trim().to_string();
+        if q.is_empty() { yield Ok::<Event, Infallible>(sse_event("error", json!({"message":"Empty query"}))); return; }
+
+        if kind == "web" {
+            yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"search","message": format!("Searching DuckDuckGo: {}", q), "url": format!("https://html.duckduckgo.com/html/?q={}", urlencoding::encode(&q))})));
+            let search_res = match tools::search_duckduckgo(&client, &q, 6).await {
+                Ok(items) if !items.is_empty() => Ok(items),
+                Ok(_) => {
+                    let simplified: String = q.split_whitespace().take(8).collect::<Vec<_>>().join(" ");
+                    yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"search","message": format!("No results, retrying with: {}", simplified), "url": format!("https://html.duckduckgo.com/html/?q={}", urlencoding::encode(&simplified))})));
+                    tools::search_duckduckgo(&client, &simplified, 6).await
+                }
+                Err(e) => Err(e),
+            };
+            match search_res {
+                Ok(items) => {
+                    let mut selected = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    for it in items.iter() {
+                        let norm = tools::normalize_result_url(&it.url);
+                        if norm.is_empty() || seen.contains(&norm) { continue; }
+                        seen.insert(norm.clone());
+                        selected.push(tools::WebResult { title: it.title.clone(), url: norm, snippet: it.snippet.clone() });
+                        if selected.len() >= 4 { break; }
+                    }
+                    yield Ok::<Event, Infallible>(sse_event("results", json!({"tool":"web","query": q, "items": selected})));
+                    let mut sources: Vec<tools::EvidenceSource> = Vec::new();
+                    let fetch_n = selected.len().min(3);
+                    for (idx, item) in selected.iter().take(fetch_n).enumerate() {
+                        let id = format!("S{}", idx + 1);
+                        yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"reading","message": format!("Reading source {}: {}", id, item.title), "url": item.url, "id": id})));
+                        match tools::fetch_and_clean(&client, &item.url).await {
+                            Ok((title, text)) => {
+                                let extract = tools::pick_relevant_extract(&text, &q, 1800);
+                                let src = tools::EvidenceSource { id: id.clone(), title: if title.is_empty() { item.title.clone() } else { title }, url: item.url.clone(), domain: tools::domain_of(&item.url), snippet: item.snippet.clone(), extract, kind: "web".into() };
+                                yield Ok::<Event, Infallible>(sse_event("source", json!(src))); sources.push(src);
+                            }
+                            Err(e) => {
+                                let src = tools::EvidenceSource { id: id.clone(), title: item.title.clone(), url: item.url.clone(), domain: tools::domain_of(&item.url), snippet: item.snippet.clone(), extract: item.snippet.clone(), kind: "web".into() };
+                                yield Ok::<Event, Infallible>(sse_event("source_error", json!({"id": id, "url": item.url, "error": e.to_string()}))); sources.push(src);
+                            }
+                        }
+                    }
+                    for (j, item) in selected.iter().skip(fetch_n).enumerate() { let id = format!("S{}", fetch_n + j + 1); sources.push(tools::EvidenceSource { id, title: item.title.clone(), url: item.url.clone(), domain: tools::domain_of(&item.url), snippet: item.snippet.clone(), extract: String::new(), kind: "web-ref".into() }); }
+                    let header = format!("WEB RESEARCH (DuckDuckGo + source reading) for: {}", q);
+                    let extra = format!("Reviewed {} result(s) and read {} source(s) in depth.", selected.len(), fetch_n);
+                    let context = tools::build_context(&header, &sources, &extra);
+                    yield Ok::<Event, Infallible>(sse_event("done", json!(tools::ToolResponse { ok: true, tool: "web".into(), query: q, context, items: selected, sources, error: None })));
+                }
+                Err(e) => { yield Ok::<Event, Infallible>(sse_event("error", json!({"message": format!("Web search error: {}", e)}))); }
+            }
+        } else if kind == "github" {
+            yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"search","message": format!("Searching GitHub: {}", q), "url": format!("https://github.com/search?q={}&type=repositories", urlencoding::encode(&q))})));
+            match tools::search_github_repos(&client, &q).await {
+                Ok(repos) => {
+                    let items: Vec<tools::WebResult> = repos.iter().take(4).map(|r| tools::WebResult { title: r.full_name.clone(), url: r.html_url.clone(), snippet: format!("⭐ {} · {}", r.stars, r.description.clone().unwrap_or_default()) }).collect();
+                    yield Ok::<Event, Infallible>(sse_event("results", json!({"tool":"github","query": q, "items": items})));
+                    let mut sources: Vec<tools::EvidenceSource> = Vec::new();
+                    for (i, repo) in repos.iter().take(4).enumerate() {
+                        let id = format!("S{}", i + 1);
+                        let mut extract = String::new();
+                        if i < 2 {
+                            yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"reading","message": format!("Reading README: {}", repo.full_name), "url": format!("https://github.com/{}", repo.full_name), "id": id})));
+                            if let Ok(readme) = tools::fetch_github_readme(&client, &repo.full_name).await { extract = tools::pick_relevant_extract(&readme, &q, 1600); }
+                        }
+                        if extract.is_empty() { extract = repo.description.clone().unwrap_or_default(); }
+                        let snippet = format!("⭐ {} · {} · {}", repo.stars, repo.language.clone().unwrap_or_else(|| "n/a".into()), repo.description.clone().unwrap_or_else(|| "no description".into()));
+                        let src = tools::EvidenceSource { id, title: format!("{} ({}★)", repo.full_name, repo.stars), url: repo.html_url.clone(), domain: "github.com".into(), snippet, extract, kind: "github".into() };
+                        yield Ok::<Event, Infallible>(sse_event("source", json!(src))); sources.push(src);
+                    }
+                    let header = format!("GITHUB RESEARCH (repos + README) for: {}", q);
+                    let context = tools::build_context(&header, &sources, &format!("Reviewed {} repository(ies).", sources.len()));
+                    yield Ok::<Event, Infallible>(sse_event("done", json!(tools::ToolResponse { ok: true, tool: "github".into(), query: q, context, items, sources, error: None })));
+                }
+                Err(e) => { yield Ok::<Event, Infallible>(sse_event("error", json!({"message": format!("GitHub search error: {}", e)}))); }
+            }
+        } else if kind == "url" {
+            let target = if q.starts_with("http://") || q.starts_with("https://") { q.clone() } else { format!("https://{}", q) };
+            yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"reading","message": format!("Reading page: {}", target), "url": target})));
+            let res = tools::tool_url(&client, &target).await;
+            for s in &res.sources { yield Ok::<Event, Infallible>(sse_event("source", json!(s))); }
+            yield Ok::<Event, Infallible>(sse_event("done", json!(res)));
+        } else if kind == "arbol" {
+            yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"search","message": format!("Searching local library: {}", q), "path": library_path})));
+            let res = tools::tool_arbol(&library_path, &q).await;
+            for s in &res.sources { yield Ok::<Event, Infallible>(sse_event("source", json!(s))); }
+            yield Ok::<Event, Infallible>(sse_event("done", json!(res)));
+        } else if kind == "wikipedia" {
+            yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"search","message": format!("Searching Wikipedia: {}", q), "url": format!("https://es.wikipedia.org/w/index.php?search={}", urlencoding::encode(&q))})));
+            let res = tools::tool_wikipedia(&client, &q).await;
+            yield Ok::<Event, Infallible>(sse_event("results", json!({"tool":"wikipedia","query": q, "items": res.items})));
+            for s in &res.sources { yield Ok::<Event, Infallible>(sse_event("source", json!(s))); }
+            yield Ok::<Event, Infallible>(sse_event("done", json!(res)));
+        } else if kind == "arxiv" {
+            yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"search","message": format!("Searching arXiv: {}", q), "url": format!("https://arxiv.org/search/?query={}&searchtype=all", urlencoding::encode(&q))})));
+            let res = tools::tool_arxiv(&client, &q).await;
+            yield Ok::<Event, Infallible>(sse_event("results", json!({"tool":"arxiv","query": q, "items": res.items})));
+            for s in &res.sources { yield Ok::<Event, Infallible>(sse_event("source", json!(s))); }
+            yield Ok::<Event, Infallible>(sse_event("done", json!(res)));
+        } else if kind == "docs" {
+            yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"search","message": format!("Searching documentation: {}", q), "url": format!("https://html.duckduckgo.com/html/?q={}", urlencoding::encode(&format!("docs {}", q)))})));
+            let res = tools::tool_docs(&client, &q).await;
+            yield Ok::<Event, Infallible>(sse_event("results", json!({"tool":"docs","query": q, "items": res.items})));
+            for s in &res.sources { yield Ok::<Event, Infallible>(sse_event("source", json!(s))); }
+            yield Ok::<Event, Infallible>(sse_event("done", json!(res)));
+        } else if kind == "multi" {
+            let sources = if multi_sources_cfg.is_empty() { vec!["web".into(),"wikipedia".into(),"github".into()] } else { multi_sources_cfg.clone() };
+            yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"search","message": format!("Multi-source research: {} ({} sources)", q, sources.join(", ")), "url": ""})));
+            let mut all_items: Vec<tools::WebResult> = Vec::new();
+            let mut all_sources: Vec<tools::EvidenceSource> = Vec::new();
+            let mut notes: Vec<String> = Vec::new();
+            for src_name in sources.iter() {
+                yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"search","message": format!("Querying source: {}", src_name), "url": ""})));
+                let r = match src_name.as_str() {
+                    "web" => tools::tool_web(&client, &q).await,
+                    "github" => tools::tool_github(&client, &q).await,
+                    "wikipedia" => tools::tool_wikipedia(&client, &q).await,
+                    "arxiv" => tools::tool_arxiv(&client, &q).await,
+                    "docs" => tools::tool_docs(&client, &q).await,
+                    "arbol" => tools::tool_arbol(&library_path, &q).await,
+                    _ => continue,
+                };
+                if r.ok {
+                    notes.push(format!("{}: {} source(s)", src_name, r.sources.len()));
+                    for it in r.items.iter().take(2) { all_items.push(it.clone()); }
+                    yield Ok::<Event, Infallible>(sse_event("results", json!({"tool": src_name, "query": q, "items": r.items})));
+                    for mut s in r.sources {
+                        let next_id = format!("S{}", all_sources.len() + 1);
+                        s.id = next_id;
+                        yield Ok::<Event, Infallible>(sse_event("source", json!(s)));
+                        all_sources.push(s);
+                        if all_sources.len() >= 8 { break; }
+                    }
+                } else {
+                    notes.push(format!("{}: {}", src_name, r.error.unwrap_or_else(|| "no results".into())));
+                }
+                if all_sources.len() >= 8 { break; }
+            }
+            let header = format!("MULTI-SOURCE RESEARCH for: {}", q);
+            let context = tools::build_context(&header, &all_sources, &notes.join(" | "));
+            yield Ok::<Event, Infallible>(sse_event("done", json!(tools::ToolResponse { ok: !all_sources.is_empty(), tool: "multi".into(), query: q, context, items: all_items, sources: all_sources, error: None })));
+        } else {
+            yield Ok::<Event, Infallible>(sse_event("error", json!({"message": format!("Unknown investigation type: {}", kind)})));
+        }
+    };
+
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CmdPlanReq {
+    pub command: String,
+}
+
+pub async fn tool_cmd_plan(Json(payload): Json<CmdPlanReq>) -> impl IntoResponse {
+    Json(tools::plan_cmd(&payload.command))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CmdExecReq {
+    pub command: String,
+}
+
+pub async fn tool_cmd_exec(Json(payload): Json<CmdExecReq>) -> impl IntoResponse {
+    // No PS4 lock here; command runs locally. The result may be sent to PS4 later by /chat.
+    let res = tools::exec_cmd(&payload.command).await;
+    Json(res)
+}
+
+// ---------- History endpoints ----------
+
+pub async fn list_history(State(state): State<AppState>) -> impl IntoResponse {
+    let st = state.storage.lock().await;
+    let mut items: Vec<Value> = st
+        .conversations
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "title": c.title,
+                "created_at": c.created_at,
+                "updated_at": c.updated_at,
+                "message_count": c.messages.len(),
+            })
+        })
+        .collect();
+    items.sort_by(|a, b| b["updated_at"].as_u64().cmp(&a["updated_at"].as_u64()));
+    Json(json!({"ok": true, "active_conversation_id": st.active_conversation_id, "items": items}))
+}
+
+pub async fn get_history(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let st = state.storage.lock().await;
+    match st.get_conversation(&id) {
+        Some(c) => Json(json!({"ok": true, "conversation": c})).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "Conversation not found"}))).into_response(),
+    }
+}
+
+pub async fn delete_history(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let mut st = state.storage.lock().await;
+    let removed = st.delete_conversation(&id);
+    let _ = st.save();
+    Json(json!({"ok": removed, "active_conversation_id": st.active_conversation_id}))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveHistoryReq {
+    pub conversation: Conversation,
+}
+
+pub async fn save_history(State(state): State<AppState>, Json(payload): Json<SaveHistoryReq>) -> impl IntoResponse {
+    let mut st = state.storage.lock().await;
+    st.upsert_conversation(payload.conversation);
+    let _ = st.save();
+    Json(json!({"ok": true}))
+}
+
+pub async fn new_chat(State(state): State<AppState>) -> impl IntoResponse {
+    let mut st = state.storage.lock().await;
+    let conv = st.new_conversation();
+    let _ = st.save();
+    Json(json!({"ok": true, "conversation": conv}))
+}
+
+// ---------- Chat / PS4 proxy ----------
+
+#[derive(Debug, Deserialize)]
+pub struct ChatRequest {
+    pub messages: Vec<ClientMessage>,
+    #[serde(default)]
+    pub think: bool,
+    /// Optional: when true, allow server-side tool calling loop (default true)
+    #[serde(default = "default_true")]
+    pub auto_tools: bool,
+    /// Optional conversation id to associate/save
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    /// Optional search mode override (auto/web/github/wikipedia/arxiv/docs/arbol/multi)
+    #[serde(default)]
+    pub search_mode: Option<String>,
+}
+
+fn default_true() -> bool { true }
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ClientMessage {
+    pub role: String,
+    pub content: String,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+}
+
+fn sse_event(name: &str, data: Value) -> Event {
+    Event::default().event(name).data(data.to_string())
+}
+
+pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest>) -> Response {
+    // Prepare config snapshot
+    let (config, _conv_id) = {
+        let st = state.storage.lock().await;
+        let conv_id = payload.conversation_id.clone().or_else(|| st.active_conversation_id.clone());
+        (st.config.clone(), conv_id)
+    };
+
+    let ps4_url = config.ps4_url.trim_end_matches('/').to_string();
+    let system_prompt = config.active_prompt();
+    let search_mode = payload.search_mode.clone().unwrap_or_else(|| config.search_mode.clone());
+
+    push_log(&state, json!({"ts": now_ts(), "kind":"chat_request", "ps4_url": ps4_url, "think": payload.think, "auto_tools": payload.auto_tools, "search_mode": search_mode.clone(), "messages": payload.messages.len(), "last_user": payload.messages.iter().rev().find(|m| m.role=="user").map(|m| trim_to_chars(&m.content, 800)).unwrap_or_default()})).await;
+
+    // Build messages for PS4 (OpenAI format). Keep same system prefix for cache.
+    let mut ps4_messages: Vec<Value> = Vec::new();
+    ps4_messages.push(json!({"role": "system", "content": system_prompt}));
+
+    // Apply slash-command tool augmentation on the latest user message.
+    let mut messages = payload.messages.clone();
+    let mut tool_context_note: Option<String> = None;
+    if let Some(last) = messages.iter().rev().find(|m| m.role == "user").cloned() {
+        let trimmed = last.content.trim();
+        if let Some(tool_res) = maybe_run_slash_tool(&state, &config.library_path, trimmed).await {
+            let ctx = if tool_res.context.trim().is_empty() {
+                tool_res.error.clone().unwrap_or_else(|| "(no result)".into())
+            } else {
+                tool_res.context.clone()
+            };
+            if let Some(last_mut) = messages.iter_mut().rev().find(|m| m.role == "user") {
+                let enriched = format!(
+                    "{}\n\n[TOOL CONTEXT]\n{}\n\n[INSTRUCTIONS]\nAnswer using ONLY the context above when relevant. Cite sources as [S1], [S2]. If evidence is missing, reply exactly: \"Not found in reviewed sources\" and explain what was missing. Do not invent links.",
+                    trimmed,
+                    trim_to_chars(&ctx, MAX_CONTEXT_CHARS)
+                );
+                last_mut.content = enriched;
+                tool_context_note = Some(format!("Tool /{} executed ({} source(s)).", tool_res.tool, tool_res.sources.len()));
+            }
+        } else if trimmed.starts_with("/cmd ") {
+            let cmd = trimmed.strip_prefix("/cmd ").unwrap_or("").trim();
+            let plan = tools::plan_cmd(cmd);
+            let msg = format!(
+                "Proposed command: `{}`\n\nRun this command only if the user confirms it from the UI. Do not run it on your own.",
+                plan.command
+            );
+            let stream = async_stream::stream! {
+                yield Ok::<Event, Infallible>(sse_event("tool", json!({"tool":"cmd","plan": plan})));
+                yield Ok::<Event, Infallible>(sse_event("delta", json!({"content": msg})));
+                yield Ok::<Event, Infallible>(sse_event("done", json!({"ok": true, "reason":"cmd_plan"})));
+            };
+            return Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+        }
+    }
+
+    // Limit total context size roughly by trimming older messages content (keep system + last 12 messages)
+    let max_msgs = 16usize;
+    let start = messages.len().saturating_sub(max_msgs);
+    for m in messages.iter().skip(start) {
+        let role = match m.role.as_str() {
+            "assistant" | "user" | "system" => m.role.as_str(),
+            _ => "user",
+        };
+        let content = trim_to_chars(&m.content, MAX_CONTEXT_CHARS);
+        ps4_messages.push(json!({"role": role, "content": content}));
+    }
+
+    // Acquire PS4 lock (strict queue). We hold it for the duration of the streaming response.
+    let permit = state.ps4_lock.clone().lock_owned().await;
+
+    // Spawned stream that performs the request and forwards SSE.
+    let client = state.client.clone();
+    let think = payload.think;
+    let auto_tools = payload.auto_tools;
+
+    let stream = async_stream::stream! {
+        yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"thinking","message":"Thinking / queued for PS4..."})));
+        if let Some(note) = tool_context_note {
+            yield Ok::<Event, Infallible>(sse_event("meta", json!({"note": note})));
+        }
+        // Hold permit until stream ends
+        let _permit = permit;
+        yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"thinking","message":"Generating response (PS4)..."})));
+
+        // Tool-calling loop (non-stream detection) then final stream.
+        let mut working_messages = ps4_messages.clone();
+        let mut tool_round = 0usize;
+        let max_tool_rounds = 2usize;
+
+        // log outgoing payload summary
+        push_log(&state, json!({"ts": now_ts(), "kind":"ps4_request", "url": format!("{}/chat/completions", ps4_url), "think": think, "auto_tools": auto_tools, "messages": working_messages.iter().map(|m| json!({"role": m.get("role"), "content_preview": m.get("content").and_then(|c| c.as_str()).map(|t| trim_to_chars(t, 400)).unwrap_or_default()})).collect::<Vec<_>>()})).await;
+
+        if auto_tools {
+            loop {
+                if tool_round >= max_tool_rounds { break; }
+                yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"thinking","message": if tool_round == 0 { "Thinking..." } else { "Analyzing tool results..." }})));
+                match request_ps4_once(&client, &ps4_url, &working_messages, think, false, true).await {
+                    Ok(OneShot::ToolCalls { tool_calls, assistant_content, reasoning }) => {
+                        tool_round += 1;
+                        // Filter tool calls according to the active search mode.
+                        let allowed = allowed_tool_names(&search_mode);
+                        let tool_calls: Vec<Value> = tool_calls
+                            .into_iter()
+                            .filter(|tc| {
+                                let name = tc.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+                                allowed.contains(&name) || name.is_empty()
+                            })
+                            .collect();
+                        if tool_calls.is_empty() {
+                            // The search mode excludes every requested tool; go to the final stream.
+                            break;
+                        }
+                        // append assistant tool call message
+                        working_messages.push(json!({
+                            "role": "assistant",
+                            "content": assistant_content.unwrap_or_default(),
+                            "tool_calls": tool_calls,
+                        }));
+                        // execute tools
+                        for tc in tool_calls.iter() {
+                            let name = tc.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+                            let args_str = tc.get("function").and_then(|f| f.get("arguments")).and_then(|v| v.as_str()).unwrap_or("{}");
+                            let args: Value = serde_json::from_str(args_str).unwrap_or(json!({}));
+                            let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            let query_hint = args.get("query").and_then(|v| v.as_str()).or_else(|| args.get("url").and_then(|v| v.as_str())).unwrap_or("");
+                            let url_hint = if name == "web_search" { format!("https://html.duckduckgo.com/html/?q={}", urlencoding::encode(query_hint)) }
+                                else if name == "github_search" { format!("https://github.com/search?q={}&type=repositories", urlencoding::encode(query_hint)) }
+                                else if name == "read_url" { query_hint.to_string() }
+                                else { String::new() };
+                            yield Ok::<Event, Infallible>(sse_event("tool", json!({"name": name, "status":"running", "query": query_hint, "url": url_hint})));
+                            let tool_result = execute_tool_call(&client, &config.library_path, name, &args).await;
+                            // emit sources for UI
+                            if let Some(sources) = tool_result.get("sources") {
+                                yield Ok::<Event, Infallible>(sse_event("meta", json!({"note": format!("{} completed", name), "sources": sources})));
+                            }
+                            let content = serde_json::to_string(&tool_result).unwrap_or_else(|_| "{\"error\":\"serialization\"}".into());
+                            working_messages.push(json!({
+                                "role": "tool",
+                                "tool_call_id": id,
+                                "name": name,
+                                "content": trim_to_chars(&content, MAX_CONTEXT_CHARS),
+                            }));
+                            yield Ok::<Event, Infallible>(sse_event("tool", json!({"name": name, "status":"done"})));
+                        }
+                        // Emit reasoning (if any) from the tool-call assistant message.
+                        if let Some(r) = reasoning {
+                            if !r.is_empty() {
+                                yield Ok::<Event, Infallible>(sse_event("reasoning", json!({"content": r})));
+                            }
+                        }
+                        // continue loop to allow another round or final
+                        continue;
+                    }
+                    Ok(OneShot::Final { content, reasoning, usage }) => {
+                        // Model answered directly without tool calls; stream it as a single delta for simplicity.
+                        if let Some(r) = reasoning {
+                            if !r.is_empty() {
+                                yield Ok::<Event, Infallible>(sse_event("reasoning", json!({"content": r})));
+                            }
+                        }
+                        if !content.is_empty() {
+                            yield Ok::<Event, Infallible>(sse_event("delta", json!({"content": content})));
+                        }
+                        yield Ok::<Event, Infallible>(sse_event("done", json!({"ok": true, "usage": usage})));
+                        return;
+                    }
+                    Ok(OneShot::NoToolSupport) => {
+                        // fall back to streaming directly
+                        break;
+                    }
+                    Err(e) => {
+                        // if the non-stream probe failed, fall back to streaming attempt
+                        yield Ok::<Event, Infallible>(sse_event("meta", json!({"warning": format!("Tool-calling probe failed, falling back to direct stream: {}", e)})));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Final streaming request
+        let body = build_chat_body(&working_messages, think, true, false);
+        let endpoint = format!("{}/chat/completions", ps4_url.trim_end_matches('/'));
+        let resp = match client.post(&endpoint).json(&body).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                yield Ok::<Event, Infallible>(sse_event("error", json!({"message": format!("Could not connect to PS4: {}", e)})));
+                return;
+            }
+        };
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            yield Ok::<Event, Infallible>(sse_event("error", json!({"message": format!("PS4 error ({}): {}", status, trim_to_chars(&text, 1000))})));
+            return;
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut buffer = String::new();
+        let mut full = String::new();
+        let mut full_reasoning = String::new();
+        let mut finish_reason: Option<String> = None;
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    let part = String::from_utf8_lossy(&bytes);
+                    buffer.push_str(&part);
+                    while let Some(pos) = buffer.find('\n') {
+                        let mut line = buffer[..pos].to_string();
+                        buffer = buffer[pos + 1..].to_string();
+                        if line.ends_with('\r') { line.pop(); }
+                        let line = line.trim();
+                        if line.is_empty() { continue; }
+                        if !line.starts_with("data:") { continue; }
+                        let data = line.trim_start_matches("data:").trim();
+                        if data == "[DONE]" {
+                            yield Ok::<Event, Infallible>(sse_event("done", json!({"ok": true, "finish_reason": finish_reason})));
+                            return;
+                        }
+                        if let Ok(v) = serde_json::from_str::<Value>(data) {
+                            // OpenAI-style delta
+                            if let Some(choices) = v.get("choices").and_then(|c| c.as_array()) {
+                                if let Some(choice) = choices.first() {
+                                    if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()) {
+                                        finish_reason = Some(fr.to_string());
+                                    }
+                                    let delta = choice.get("delta").cloned().unwrap_or_else(|| choice.get("message").cloned().unwrap_or(Value::Null));
+                                    if let Some(reasoning) = delta.get("reasoning_content").and_then(|x| x.as_str()) {
+                                        if !reasoning.is_empty() {
+                                            full_reasoning.push_str(reasoning);
+                                            yield Ok::<Event, Infallible>(sse_event("reasoning", json!({"content": reasoning})));
+                                        }
+                                    }
+                                    // some models use "reasoning"
+                                    if let Some(reasoning) = delta.get("reasoning").and_then(|x| x.as_str()) {
+                                        if !reasoning.is_empty() {
+                                            full_reasoning.push_str(reasoning);
+                                            yield Ok::<Event, Infallible>(sse_event("reasoning", json!({"content": reasoning})));
+                                        }
+                                    }
+                                    if let Some(content) = delta.get("content").and_then(|x| x.as_str()) {
+                                        if !content.is_empty() {
+                                            full.push_str(content);
+                                            yield Ok::<Event, Infallible>(sse_event("delta", json!({"content": content})));
+                                        }
+                                    }
+                                    // tool calls in stream (best effort)
+                                    if let Some(tcs) = delta.get("tool_calls") {
+                                        yield Ok::<Event, Infallible>(sse_event("tool_calls_delta", json!({"tool_calls": tcs})));
+                                    }
+                                }
+                            }
+                            // usage
+                            if let Some(usage) = v.get("usage") {
+                                yield Ok::<Event, Infallible>(sse_event("usage", json!({"usage": usage})));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    yield Ok::<Event, Infallible>(sse_event("error", json!({"message": format!("Stream interrupted: {}", e)})));
+                    return;
+                }
+            }
+        }
+        yield Ok::<Event, Infallible>(sse_event("done", json!({"ok": true, "finish_reason": finish_reason})));
+    };
+
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+        .into_response()
+}
+
+fn build_chat_body(messages: &[Value], think: bool, stream: bool, include_tools: bool) -> Value {
+    let mut body = json!({
+        "messages": messages,
+        "stream": stream,
+        "temperature": 0.2,
+        "chat_template_kwargs": {"enable_thinking": think}
+    });
+    if stream {
+        body["stream_options"] = json!({"include_usage": true});
+    }
+    if include_tools {
+        body["tools"] = json!(tool_definitions());
+        body["tool_choice"] = json!("auto");
+        body["parallel_tool_calls"] = json!(false);
+    }
+    body
+}
+
+fn allowed_tool_names(search_mode: &str) -> Vec<&'static str> {
+    match search_mode {
+        "web" => vec!["web_search", "read_url", "propose_cmd"],
+        "github" => vec!["github_search", "propose_cmd"],
+        "wikipedia" => vec!["wikipedia_search", "propose_cmd"],
+        "arxiv" => vec!["arxiv_search", "propose_cmd"],
+        "docs" => vec!["docs_search", "propose_cmd"],
+        "arbol" => vec!["search_arbol", "propose_cmd"],
+        "multi" => vec!["multi_search", "propose_cmd"],
+        _ => vec![
+            "web_search", "github_search", "wikipedia_search", "arxiv_search",
+            "docs_search", "read_url", "search_arbol", "multi_search", "propose_cmd",
+        ],
+    }
+}
+
+fn tool_definitions() -> Vec<Value> {
+    vec![
+        json!({"type":"function","function":{"name":"web_search","description":"Search the web (DuckDuckGo) and read top sources. Returns verified evidence [S#].","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
+        json!({"type":"function","function":{"name":"github_search","description":"Search repositories on GitHub and read READMEs. Evidence [S#].","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
+        json!({"type":"function","function":{"name":"wikipedia_search","description":"Search Wikipedia (ES/EN) and return extracts with evidence [S#].","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
+        json!({"type":"function","function":{"name":"arxiv_search","description":"Search papers on arXiv and return summaries with evidence [S#].","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
+        json!({"type":"function","function":{"name":"docs_search","description":"Search technical documentation and read sources [S#].","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
+        json!({"type":"function","function":{"name":"read_url","description":"Read a URL and return clean content as evidence [S1].","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}}),
+        json!({"type":"function","function":{"name":"search_arbol","description":"Search the local library (.md/.txt) and return evidence [S#].","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
+        json!({"type":"function","function":{"name":"multi_search","description":"Search multiple sources (web/wikipedia/github/docs/arxiv) and combine evidence [S#]. Use it to investigate deeply.","parameters":{"type":"object","properties":{"query":{"type":"string"},"sources":{"type":"array","items":{"type":"string"}}},"required":["query"]}}}),
+        json!({"type":"function","function":{"name":"propose_cmd","description":"Propose a local command plan. The command is not executed until the user confirms it in the UI.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}),
+    ]
+}
+
+enum OneShot {
+    ToolCalls { tool_calls: Vec<Value>, assistant_content: Option<String>, reasoning: Option<String> },
+    Final { content: String, reasoning: Option<String>, usage: Value },
+    NoToolSupport,
+}
+
+async fn request_ps4_once(
+    client: &reqwest::Client,
+    ps4_url: &str,
+    messages: &[Value],
+    think: bool,
+    stream: bool,
+    include_tools: bool,
+) -> Result<OneShot, String> {
+    let endpoint = format!("{}/chat/completions", ps4_url.trim_end_matches('/'));
+    let body = build_chat_body(messages, think, stream, include_tools);
+    let resp = client.post(&endpoint).json(&body).send().await.map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        // If tools not supported, signal fallback
+        let lower = text.to_lowercase();
+        if include_tools && (lower.contains("tool") || lower.contains("unknown") || lower.contains("not supported") || lower.contains("invalid")) {
+            return Ok(OneShot::NoToolSupport);
+        }
+        return Err(format!("HTTP {}: {}", status, trim_to_chars(&text, 800)));
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {e}. Body: {}", trim_to_chars(&text, 500)))?;
+    let choice = v.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()).cloned().unwrap_or(Value::Null);
+    let message = choice.get("message").cloned().unwrap_or(Value::Null);
+    let tool_calls = message.get("tool_calls").and_then(|tc| tc.as_array()).cloned().unwrap_or_default();
+    let content = message.get("content").and_then(|c| c.as_str()).map(|s| s.to_string());
+    let reasoning = message.get("reasoning_content").and_then(|c| c.as_str()).map(|s| s.to_string())
+        .or_else(|| message.get("reasoning").and_then(|c| c.as_str()).map(|s| s.to_string()));
+    let usage = v.get("usage").cloned().unwrap_or(json!({}));
+    if !tool_calls.is_empty() {
+        return Ok(OneShot::ToolCalls { tool_calls, assistant_content: content, reasoning });
+    }
+    Ok(OneShot::Final { content: content.unwrap_or_default(), reasoning, usage })
+}
+
+
+
+async fn execute_tool_call(client: &reqwest::Client, library_path: &str, name: &str, args: &Value) -> Value {
+    match name {
+        "web_search" => json!(tools::tool_web(client, args.get("query").and_then(|v| v.as_str()).unwrap_or("")).await),
+        "github_search" => json!(tools::tool_github(client, args.get("query").and_then(|v| v.as_str()).unwrap_or("")).await),
+        "wikipedia_search" => json!(tools::tool_wikipedia(client, args.get("query").and_then(|v| v.as_str()).unwrap_or("")).await),
+        "arxiv_search" => json!(tools::tool_arxiv(client, args.get("query").and_then(|v| v.as_str()).unwrap_or("")).await),
+        "docs_search" => json!(tools::tool_docs(client, args.get("query").and_then(|v| v.as_str()).unwrap_or("")).await),
+        "read_url" => json!(tools::tool_url(client, args.get("url").and_then(|v| v.as_str()).unwrap_or("")).await),
+        "search_arbol" => json!(tools::tool_arbol(library_path, args.get("query").and_then(|v| v.as_str()).unwrap_or("")).await),
+        "multi_search" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let sources: Vec<String> = args.get("sources").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+            json!(tools::tool_multi(client, library_path, q, &sources).await)
+        }
+        "propose_cmd" => { let command = args.get("command").and_then(|v| v.as_str()).unwrap_or(""); json!({"ok": true, "tool":"propose_cmd", "plan": tools::plan_cmd(command), "note":"Proposed command; requires user confirmation in the UI."}) }
+        _ => json!({"ok": false, "error": format!("Unknown tool: {name}")}),
+    }
+}
+
+async fn maybe_run_slash_tool(state: &AppState, library_path: &str, text: &str) -> Option<tools::ToolResponse> {
+    let trimmed = text.trim();
+    if trimmed.contains("[TOOL CONTEXT]") { return None; }
+    let (cmd, q) = if let Some(q) = trimmed.strip_prefix("/web ") { ("web", q) }
+        else if let Some(q) = trimmed.strip_prefix("/gh ") { ("github", q) }
+        else if let Some(q) = trimmed.strip_prefix("/url ") { ("url", q) }
+        else if let Some(q) = trimmed.strip_prefix("/arbol ") { ("arbol", q) }
+        else if let Some(q) = trimmed.strip_prefix("/wiki ") { ("wikipedia", q) }
+        else if let Some(q) = trimmed.strip_prefix("/arxiv ") { ("arxiv", q) }
+        else if let Some(q) = trimmed.strip_prefix("/docs ") { ("docs", q) }
+        else if let Some(q) = trimmed.strip_prefix("/multi ") { ("multi", q) }
+        else { return None; };
+    let q = q.trim();
+    if q.is_empty() { return Some(tools::ToolResponse { ok:false, tool:cmd.into(), query:q.into(), context:format!("Error: usage /{} <query>", cmd), items:vec![], sources:vec![], error:Some("Empty query".into()) }); }
+    Some(match cmd {
+        "web" => tools::tool_web(&state.client, q).await,
+        "github" => tools::tool_github(&state.client, q).await,
+        "url" => tools::tool_url(&state.client, q).await,
+        "arbol" => tools::tool_arbol(library_path, q).await,
+        "wikipedia" => tools::tool_wikipedia(&state.client, q).await,
+        "arxiv" => tools::tool_arxiv(&state.client, q).await,
+        "docs" => tools::tool_docs(&state.client, q).await,
+        "multi" => {
+            let sources = { let st = state.storage.lock().await; st.config.multi_sources.clone() };
+            tools::tool_multi(&state.client, library_path, q, &sources).await
+        }
+        _ => return None,
+    })
+}
+
