@@ -63,14 +63,14 @@ All research/command primitives and the evidence model.
 ### `src/storage.rs`
 Persistence and data model.
 
-- `AppConfig`: `ps4_url`, `library_path`, system profiles, `search_mode`, `multi_sources`.
+- `AppConfig`: `ps4_url`, `library_path`, system profiles (`name`, `prompt`, optional `avatar` as emoji, image URL, or small `data:image` URL), `search_mode`, `multi_sources`, `reasoning_mode`.
 - `Conversation` / `ChatMessage` (messages may include `reasoning` and `tool_context`).
 - `Storage`: loads/saves `storage.json` under the local data dir; ensures an active conversation exists.
 - Helpers: `expand_tilde`, `trim_to_chars` (context limiting), `now_ts`.
 - Limits: `MAX_CONTEXT_CHARS` (12,000 chars) used when building prompts/tool context.
 
 ### `static/`
-- `index.html` - layout (sidebar history, top bar with health/Config/Logs buttons, chat, composer, Configuration modal, logs modal). Quick-access chips and quick prompt cards were removed; slash commands are available via a datalist in the composer.
+- `index.html` - layout (sidebar history, top bar with health/active-assistant/Config/Logs buttons, chat, composer, Configuration modal, logs modal). Quick-access chips and quick prompt cards were removed; slash commands are available via a datalist in the composer.
 - `app.js` - UI state, calls `/api/*`, renders streaming SSE, investigation cards, logs modal, and cmd confirmation flow.
 - `style.css` - styling.
 

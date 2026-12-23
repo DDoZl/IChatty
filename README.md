@@ -17,7 +17,7 @@ The app is a native Rust binary (Axum) that serves an embedded web UI, proxies c
 - **Local library search** (`/arbol`) over `.md` and `.txt` files in a configured folder.
 - **Command planning/execution with confirmation** (`/cmd` plans; execution happens only after an explicit UI action).
 - **Conversation history** stored locally (create/list/load/delete).
-- **System prompt profiles** (editable in the UI, persisted locally).
+- **Assistant profiles** (name, system prompt, and photo/emoji; editable in the UI, persisted locally, shown beside assistant messages).
 - **Basic observability**: health check, session token stats (from PS4 usage), and an in-memory API log.
 
 ## Architecture (high level)
@@ -79,7 +79,7 @@ You can configure the app from the UI (Configuration modal) or by editing the st
 
 - **PS4 API URL**: OpenAI-compatible base URL, default `http://192.168.1.9:8080/v1`.
 - **Library path** (for `/arbol`): default `~/Documents/AI_Library`.
-- **System profile**: selectable/editable prompt profiles.
+- **Assistants**: selectable/editable profiles with a custom name, system prompt, and photo (upload a local image, an image URL, or an emoji). Uploaded photos are resized to 128×128 JPEG and stored in the local config. The active assistant's name and avatar appear in the top bar, sidebar, and message headers.
 - **Search mode**: `auto`, `web`, `github`, `wikipedia`, `arxiv`, `docs`, `arbol`, `multi`.
 - **Reasoning mode**: `auto` (model decides), `off` (never), `on` (force thinking).
 - **Multi-source list**: used by `/multi` and multi search (default: web, wikipedia, github, docs).

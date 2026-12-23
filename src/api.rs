@@ -55,16 +55,24 @@ pub async fn set_config(State(state): State<AppState>, Json(payload): Json<Confi
     }
     if let Some(profiles) = payload.system_profiles {
         if !profiles.is_empty() {
-            // keep prompts short-ish but don't hard fail; just accept
+            // Keep prompts short-ish but don't hard fail; just accept.
+            // Avatars can be a short emoji, an image URL, or a small data:image URL.
             st.config.system_profiles = profiles
                 .into_iter()
                 .map(|mut p| {
-                    p.name = p.name.trim().to_string();
+                    p.name = p.name.trim().chars().take(60).collect();
                     p.prompt = p.prompt.trim().to_string();
+                    p.avatar = p.avatar.as_deref().map(str::trim).filter(|a| !a.is_empty()).filter(|a| {
+                        (a.starts_with("data:image/") && a.len() <= 200_000)
+                            || (a.len() <= 2048 && (a.starts_with("http://") || a.starts_with("https://")))
+                            || a.chars().count() <= 16
+                    }).map(str::to_string);
                     p
                 })
                 .filter(|p| !p.name.is_empty() && !p.prompt.is_empty())
                 .collect();
+            let mut seen = std::collections::HashSet::new();
+            st.config.system_profiles.retain(|p| seen.insert(p.name.clone()));
             if st.config.system_profiles.is_empty() {
                 st.config.system_profiles = storage::AppConfig::default().system_profiles;
             }

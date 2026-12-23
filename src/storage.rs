@@ -32,7 +32,7 @@ fn default_reasoning_mode() -> String { "auto".to_string() }
 pub struct SystemProfile {
     pub name: String,
     pub prompt: String,
-    /// Optional avatar (emoji or URL) shown for this profile.
+    /// Optional avatar (emoji, image URL, or small data:image URL) shown for this profile.
     #[serde(default)]
     pub avatar: Option<String>,
 }

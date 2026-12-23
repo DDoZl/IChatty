@@ -13,6 +13,7 @@
     healthTimer: null,
     searchMode: 'auto',
     lastModel: '-',
+    editingProfileName: undefined,
   };
 
   // ---------- Utilities ----------
@@ -54,6 +55,99 @@
   function toolLabel(name) {
     const key = String(name || '').toLowerCase();
     return TOOL_LABELS[key] || String(name || 'Tool');
+  }
+
+  // ---------- Assistants / avatars ----------
+  function activeProfile() {
+    const profiles = (state.config && state.config.system_profiles) || [];
+    const name = state.config && state.config.system_profile;
+    return profiles.find(p => p.name === name) || profiles[0] || null;
+  }
+
+  function avatarURL(value) {
+    const v = String(value || '').trim();
+    if (v.startsWith('data:image/') || /^https?:\/\//i.test(v)) return v;
+    return '';
+  }
+
+  function validateAvatar(value) {
+    const v = String(value || '').trim();
+    if (!v) return '';
+    if (v.startsWith('data:image/')) return v.length <= 200000 ? v : null;
+    if (/^https?:\/\//i.test(v)) return v.length <= 2048 ? v : null;
+    return [...v].length <= 16 ? v : null;
+  }
+
+  function avatarContent(avatar, label) {
+    const url = avatarURL(avatar);
+    if (url) return `<img src="${esc(url)}" alt="${esc(label || 'Assistant')}" />`;
+    const glyph = String(avatar || '').trim();
+    return esc(glyph || '◆');
+  }
+
+  function renderProfileList() {
+    const list = $('profileList');
+    if (!list || !state.config) return;
+    list.innerHTML = '';
+    const profiles = state.config.system_profiles || [];
+    const active = state.config.system_profile;
+    const editing = state.editingProfileName === '' ? '' : (state.editingProfileName || active);
+    for (const p of profiles) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'profile-item' + (p.name === editing ? ' selected' : '') + (p.name === active ? ' active' : '');
+      btn.innerHTML = `<span class="avatar avatar-sm">${avatarContent(p.avatar, p.name)}</span>` +
+        `<span class="profile-item-name">${esc(p.name)}</span>` +
+        (p.name === active ? '<span class="profile-badge">Active</span>' : '');
+      btn.onclick = () => {
+        state.editingProfileName = p.name;
+        syncProfileEditor();
+        renderProfileList();
+        if (state.config.system_profile !== p.name) {
+          saveConfig({ system_profile: p.name }).then(syncProfileUI).catch(() => {});
+        }
+      };
+      list.appendChild(btn);
+    }
+  }
+
+  function syncProfileEditor() {
+    if (!state.config) return;
+    const profiles = state.config.system_profiles || [];
+    const editing = state.editingProfileName;
+    const p = editing
+      ? (profiles.find(x => x.name === editing) || profiles.find(x => x.name === state.config.system_profile) || profiles[0])
+      : (profiles.find(x => x.name === state.config.system_profile) || profiles[0]);
+    if (editing === undefined && p) state.editingProfileName = p.name;
+    const nameEl = $('profileName');
+    const promptEl = $('profilePrompt');
+    const avatarEl = $('profileAvatar');
+    if (nameEl) nameEl.value = p ? (p.name || '') : '';
+    if (promptEl) promptEl.value = p ? (p.prompt || '') : '';
+    if (avatarEl) avatarEl.value = p ? (p.avatar || '') : '';
+    updateAvatarPreview();
+  }
+
+  function updateAvatarPreview() {
+    const preview = $('profileAvatarPreview');
+    if (!preview) return;
+    preview.innerHTML = avatarContent($('profileAvatar') ? $('profileAvatar').value : '', $('profileName') ? $('profileName').value : '');
+  }
+
+  function syncProfileUI() {
+    const p = activeProfile();
+    const name = p ? (p.name || 'Assistant') : 'Assistant';
+    const avatar = p ? p.avatar : '';
+    const brand = $('brandAvatar');
+    if (brand) brand.innerHTML = avatarContent(avatar, name);
+    const pillAvatar = $('activeProfileAvatar');
+    if (pillAvatar) pillAvatar.innerHTML = avatarContent(avatar, name);
+    const pillName = $('activeProfileName');
+    if (pillName) pillName.textContent = name;
+    const btn = $('activeProfileBtn');
+    if (btn) btn.title = `Edit ${name}`;
+    renderProfileList();
+    if (state.messages && state.messages.length) renderMessages();
   }
 
 
@@ -206,26 +300,14 @@
       const rm = $('reasoningMode'); if (rm) rm.value = state.config.reasoning_mode;
     }
     syncProfileEditor();
-  }
-
-  function syncProfileEditor() {
-    if (!state.config) return;
-    const profiles = state.config.system_profiles || [];
-    const name = state.config.system_profile || (profiles[0] && profiles[0].name) || '';
-    const p = profiles.find(x => x.name === name) || profiles[0];
-    if (!p) return;
-    const nameEl = $('profileName');
-    const promptEl = $('profilePrompt');
-    const avatarEl = $('profileAvatar');
-    if (nameEl) nameEl.value = p.name || '';
-    if (promptEl) promptEl.value = p.prompt || '';
-    if (avatarEl) avatarEl.value = p.avatar || '';
+    syncProfileUI();
   }
 
   async function saveConfig(patch) {
     const data = await api('/api/config', { method: 'POST', body: JSON.stringify(patch) });
     state.config = data.config;
     syncProfileEditor();
+    syncProfileUI();
     return data;
   }
 
@@ -411,7 +493,20 @@
 
     const meta = document.createElement('div');
     meta.className = 'msg-meta';
-    meta.textContent = m.role === 'user' ? 'You' : (m.role === 'system' ? 'System' : 'Assistant');
+    if (m.role === 'user') {
+      meta.textContent = 'You';
+    } else {
+      const p = activeProfile();
+      const name = m.role === 'system' ? 'System' : ((p && p.name) || 'Assistant');
+      const avatar = m.role === 'system' ? '' : (p && p.avatar);
+      const av = document.createElement('span');
+      av.className = 'avatar avatar-sm';
+      av.innerHTML = avatarContent(avatar, name);
+      meta.appendChild(av);
+      const label = document.createElement('span');
+      label.textContent = name;
+      meta.appendChild(label);
+    }
     el.appendChild(meta);
 
     if (m.role === 'assistant' && m.reasoning) {
@@ -703,7 +798,7 @@
           renderMessages();
           await persistActiveConversation();
         } catch (e) {
-          state.messages.push({ role: 'assistant', content: `Error preparando comando: ${e.message || e}` });
+          state.messages.push({ role: 'assistant', content: `Error preparing command: ${e.message || e}` });
           renderMessages();
         }
         return;
@@ -940,15 +1035,22 @@
     $('newChatBtn').addEventListener('click', createNewChat);
 
     // Sidebar toggle
-    $('toggleSidebar').addEventListener('click', () => {
+    const toggleSidebar = () => {
       const app = document.getElementById('app');
       if (app) app.classList.toggle('sidebar-hidden');
-    });
+    };
+    $('toggleSidebar').addEventListener('click', toggleSidebar);
+    $('sidebarCloseBtn').addEventListener('click', toggleSidebar);
 
     // Config modal open/close
     const openConfig = () => { $('configModal').classList.remove('hidden'); };
     const closeConfig = () => { $('configModal').classList.add('hidden'); };
     $('openConfigBtn').addEventListener('click', openConfig);
+    $('activeProfileBtn').addEventListener('click', () => {
+      openConfig();
+      const list = $('profileList');
+      if (list) list.scrollIntoView({ block: 'nearest' });
+    });
     $('closeConfigBtn').addEventListener('click', closeConfig);
     $('configBackdrop').addEventListener('click', closeConfig);
     $('openLogsFromConfig').addEventListener('click', async () => {
@@ -972,52 +1074,98 @@
       try { await saveConfig({ reasoning_mode: $('reasoningMode').value }); } catch {}
     });
 
-    // Profile management
+    // Assistant / profile management
+    $('profileName').addEventListener('input', updateAvatarPreview);
+    $('profileAvatar').addEventListener('input', updateAvatarPreview);
+
+    $('profileAvatarFile').addEventListener('change', (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      ev.target.value = '';
+      if (!file) return;
+      if (!file.type.startsWith('image/')) { setStatus('Please choose an image file'); return; }
+      if (file.size > 5 * 1024 * 1024) { setStatus('Image must be smaller than 5 MB'); return; }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          const size = 128;
+          const canvas = document.createElement('canvas');
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext('2d');
+          const side = Math.min(img.width, img.height);
+          ctx.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, size, size);
+          $('profileAvatar').value = canvas.toDataURL('image/jpeg', 0.82);
+          updateAvatarPreview();
+          setStatus('Photo ready — click Save assistant to apply');
+        };
+        img.onerror = () => setStatus('Could not read that image');
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+
+    $('clearAvatarBtn').addEventListener('click', () => {
+      $('profileAvatar').value = '';
+      updateAvatarPreview();
+      setStatus('Photo removed — click Save assistant to apply');
+    });
+
     $('saveProfileBtn').addEventListener('click', async () => {
       if (!state.config) return;
       const name = $('profileName').value.trim();
       const prompt = $('profilePrompt').value.trim();
+      const avatar = validateAvatar($('profileAvatar').value);
       if (!name || !prompt) { setStatus('Name and prompt required'); return; }
+      if (avatar === null) { setStatus('Photo must be an emoji, an image URL, or an uploaded image'); return; }
       const profiles = JSON.parse(JSON.stringify(state.config.system_profiles || []));
-      const current = state.config.system_profile;
-      const idx = profiles.findIndex(p => p.name === current);
+      const editing = state.editingProfileName;
+      const idx = profiles.findIndex(p => p.name === editing);
       if (idx >= 0) {
-        profiles[idx] = { name, prompt, avatar: profiles[idx].avatar || $('profileAvatar').value.trim() || null };
+        if (profiles.some((p, i) => i !== idx && p.name === name)) { setStatus('An assistant with that name already exists'); return; }
+        profiles[idx] = { name, prompt, avatar: avatar || null };
       } else {
-        profiles.push({ name, prompt, avatar: $('profileAvatar').value.trim() || null });
+        if (profiles.some(p => p.name === name)) { setStatus('An assistant with that name already exists'); return; }
+        profiles.push({ name, prompt, avatar: avatar || null });
       }
       try {
         await saveConfig({ system_profiles: profiles, system_profile: name });
-        setStatus('Profile saved');
-      } catch (e) { setStatus('Error saving profile'); }
+        state.editingProfileName = name;
+        syncProfileEditor();
+        syncProfileUI();
+        setStatus('Assistant saved');
+      } catch (e) { setStatus('Error saving assistant'); }
     });
 
-    $('newProfileBtn').addEventListener('click', async () => {
+    $('newProfileBtn').addEventListener('click', () => {
       if (!state.config) return;
-      const name = prompt('New profile name:');
-      if (!name) return;
-      const profiles = JSON.parse(JSON.stringify(state.config.system_profiles || []));
-      if (profiles.some(p => p.name === name.trim())) { setStatus('A profile with that name already exists'); return; }
-      profiles.push({ name: name.trim(), prompt: 'You are a local assistant. Answer with precision and do not invent sources.', avatar: null });
-      try {
-        await saveConfig({ system_profiles: profiles, system_profile: name.trim() });
-        setStatus('Profile created');
-      } catch (e) { setStatus('Error creating profile'); }
+      state.editingProfileName = '';
+      $('profileName').value = '';
+      $('profilePrompt').value = 'You are a local assistant. Answer with precision and do not invent sources.';
+      $('profileAvatar').value = '';
+      updateAvatarPreview();
+      renderProfileList();
+      setStatus('Enter a name, prompt, and optional photo, then Save assistant');
+      $('profileName').focus();
     });
 
     $('delProfileBtn').addEventListener('click', async () => {
       if (!state.config) return;
       const profiles = JSON.parse(JSON.stringify(state.config.system_profiles || []));
-      if (profiles.length <= 1) { setStatus('At least one profile is required'); return; }
-      const current = state.config.system_profile;
-      const idx = profiles.findIndex(p => p.name === current);
+      if (profiles.length <= 1) { setStatus('At least one assistant is required'); return; }
+      const target = state.editingProfileName || state.config.system_profile;
+      const idx = profiles.findIndex(p => p.name === target);
       if (idx < 0) return;
-      if (!confirm(`Delete profile "${current}"?`)) return;
+      if (!confirm(`Delete assistant "${target}"?`)) return;
       profiles.splice(idx, 1);
+      const next = profiles[0].name;
       try {
-        await saveConfig({ system_profiles: profiles, system_profile: profiles[0].name });
-        setStatus('Profile deleted');
-      } catch (e) { setStatus('Error deleting profile'); }
+        await saveConfig({ system_profiles: profiles, system_profile: next });
+        state.editingProfileName = next;
+        syncProfileEditor();
+        syncProfileUI();
+        setStatus('Assistant deleted');
+      } catch (e) { setStatus('Error deleting assistant'); }
     });
 
     // Logs modal
@@ -1060,6 +1208,7 @@
   }
 
   async function init() {
+    if (window.innerWidth <= 860) $('app').classList.add('sidebar-hidden');
     bindEvents();
     autoGrow();
     saveSessionTokensToUI();

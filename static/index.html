@@ -10,11 +10,12 @@
   <div class="app" id="app">
     <aside class="sidebar" id="sidebar">
       <div class="brand">
-        <div class="logo">◆</div>
+        <div class="logo" id="brandAvatar">◆</div>
         <div class="brand-text">
           <div class="brand-title">Local Assistant</div>
           <div class="brand-sub">Private · Local</div>
         </div>
+        <button class="sidebar-close" id="sidebarCloseBtn" title="Close sidebar">✕</button>
       </div>
 
       <button class="btn btn-primary full" id="newChatBtn">+ New chat</button>
@@ -48,6 +49,10 @@
             <span id="healthText">Checking...</span>
           </div>
           <div class="model-pill" id="modelPill" title="Model detected on PS4">Model: <span id="modelName">-</span></div>
+          <button class="profile-pill" id="activeProfileBtn" title="Edit assistant profile">
+            <span class="avatar avatar-sm" id="activeProfileAvatar">◆</span>
+            <span id="activeProfileName">Assistant</span>
+          </button>
           <button class="btn btn-ghost" id="openConfigBtn">Config</button>
           <button class="btn btn-ghost" id="btnLogs" title="View API and prompt logs">Logs</button>
         </div>
@@ -127,19 +132,33 @@
           <option value="on">On (force)</option>
         </select>
         <div class="panel" style="margin-top:12px;">
-          <div class="panel-title">Profiles</div>
-          <label class="field-label">Name</label>
-          <input id="profileName" class="input" type="text" placeholder="Profile name" />
+          <div class="panel-title">Assistants</div>
+          <div class="hint" style="margin-bottom:8px;">Select an assistant to edit and activate it, or create a new one.</div>
+          <div class="profile-list" id="profileList"></div>
+          <div class="row gap" style="margin-top:8px;">
+            <button class="btn btn-ghost btn-small" id="newProfileBtn">New assistant</button>
+            <button class="btn btn-ghost btn-small btn-danger" id="delProfileBtn">Delete</button>
+          </div>
+          <label class="field-label" style="margin-top:12px;">Name</label>
+          <input id="profileName" class="input" type="text" placeholder="Assistant name" maxlength="60" />
           <label class="field-label" style="margin-top:8px;">System prompt</label>
           <textarea id="profilePrompt" class="input" rows="4" style="width:100%; resize:vertical; min-height:70px;"></textarea>
-          <label class="field-label" style="margin-top:8px;">Avatar (emoji or URL)</label>
-          <input id="profileAvatar" class="input" type="text" placeholder="e.g. 🧑‍💻" />
-          <div class="row gap" style="margin-top:8px;">
-            <button class="btn btn-ghost" id="saveProfileBtn">Save profile</button>
-            <button class="btn btn-ghost" id="newProfileBtn">New</button>
-            <button class="btn btn-ghost" id="delProfileBtn">Delete</button>
+          <label class="field-label" style="margin-top:8px;">Photo</label>
+          <div class="row gap">
+            <div class="avatar-preview" id="profileAvatarPreview">◆</div>
+            <div class="avatar-fields">
+              <input id="profileAvatar" class="input" type="text" placeholder="Emoji, image URL, or upload a photo" />
+              <div class="row gap" style="margin-top:6px;">
+                <label class="btn btn-ghost btn-small" for="profileAvatarFile">Upload photo</label>
+                <input id="profileAvatarFile" class="hidden-file" type="file" accept="image/*" tabindex="-1" aria-hidden="true" />
+                <button class="btn btn-ghost btn-small" id="clearAvatarBtn">Remove photo</button>
+              </div>
+            </div>
           </div>
-          <div class="hint">Sent as a <code>system</code> message (stable prefix for caching). Keep it short and clear.</div>
+          <div class="row gap" style="margin-top:10px;">
+            <button class="btn btn-primary btn-small" id="saveProfileBtn">Save assistant</button>
+          </div>
+          <div class="hint">Uploaded photos are resized to 128×128 and stored locally. The prompt is sent as a <code>system</code> message (stable prefix for caching).</div>
         </div>
       </div>
     </div>
