@@ -1,0 +1,263 @@
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::{fs, path::PathBuf};
+use uuid::Uuid;
+
+pub const DEFAULT_PS4_URL: &str = "http://192.168.1.9:8080/v1";
+pub const DEFAULT_LIBRARY_PATH: &str = "~/Documents/AI_Library";
+pub const MAX_CONTEXT_CHARS: usize = 12_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub ps4_url: String,
+    pub library_path: String,
+    pub system_profile: String,
+    pub system_profiles: Vec<SystemProfile>,
+    #[serde(default = "default_search_mode")]
+    pub search_mode: String,
+    #[serde(default = "default_multi_sources")]
+    pub multi_sources: Vec<String>,
+}
+
+fn default_search_mode() -> String { "auto".to_string() }
+fn default_multi_sources() -> Vec<String> {
+    vec!["web".into(), "wikipedia".into(), "github".into(), "docs".into()]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemProfile {
+    pub name: String,
+    pub prompt: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            ps4_url: DEFAULT_PS4_URL.to_string(),
+            library_path: DEFAULT_LIBRARY_PATH.to_string(),
+            system_profile: "Precise Coding".to_string(),
+            system_profiles: vec![
+                SystemProfile {
+                    name: "Precise Coding".to_string(),
+                    prompt: "You are ps4-ai, a local technical assistant. Answer with precision, correct code, and concrete steps. If information is missing, say so briefly. Do not invent sources.".to_string(),
+                },
+                SystemProfile {
+                    name: "Direct Research".to_string(),
+                    prompt: "You are ps4-ai, a local research assistant. Summarize clearly, separate facts from assumptions, and cite only the provided sources. Do not invent links.".to_string(),
+                },
+                SystemProfile {
+                    name: "Direct / No Fluff".to_string(),
+                    prompt: "You are ps4-ai, a direct local assistant. Prioritize usefulness and accuracy. Respond clearly and completely within the user's constraints.".to_string(),
+                },
+            ],
+            search_mode: default_search_mode(),
+            multi_sources: default_multi_sources(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn active_prompt(&self) -> String {
+        self.system_profiles
+            .iter()
+            .find(|p| p.name == self.system_profile)
+            .map(|p| p.prompt.clone())
+            .unwrap_or_else(|| {
+                self.system_profiles
+                    .first()
+                    .map(|p| p.prompt.clone())
+                    .unwrap_or_else(|| "You are ps4-ai, a helpful assistant.".to_string())
+            })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_context: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Conversation {
+    pub id: String,
+    pub title: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub messages: Vec<ChatMessage>,
+}
+
+impl Conversation {
+    pub fn new() -> Self {
+        let now = now_ts();
+        Self {
+            id: Uuid::new_v4().to_string(),
+            title: "New chat".to_string(),
+            created_at: now,
+            updated_at: now,
+            messages: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Storage {
+    pub config: AppConfig,
+    pub conversations: Vec<Conversation>,
+    #[serde(default)]
+    pub active_conversation_id: Option<String>,
+}
+
+impl Default for Storage {
+    fn default() -> Self {
+        let conv = Conversation::new();
+        Self {
+            config: AppConfig::default(),
+            active_conversation_id: Some(conv.id.clone()),
+            conversations: vec![conv],
+        }
+    }
+}
+
+impl Storage {
+    pub fn data_dir() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("ps4-ai")
+    }
+
+    pub fn data_path() -> PathBuf {
+        Self::data_dir().join("storage.json")
+    }
+
+    pub fn load() -> Result<Self> {
+        let path = Self::data_path();
+        if !path.exists() {
+            let s = Self::default();
+            s.save()?;
+            return Ok(s);
+        }
+        let data = fs::read_to_string(path)?;
+        let mut s: Storage = serde_json::from_str(&data).unwrap_or_default();
+        if s.conversations.is_empty() {
+            let conv = Conversation::new();
+            s.active_conversation_id = Some(conv.id.clone());
+            s.conversations.push(conv);
+        }
+        if s.active_conversation_id.is_none() {
+            s.active_conversation_id = s.conversations.first().map(|c| c.id.clone());
+        }
+        // ensure config has default profiles if missing/empty
+        if s.config.system_profiles.is_empty() {
+            s.config.system_profiles = AppConfig::default().system_profiles;
+        }
+        Ok(s)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let dir = Self::data_dir();
+        fs::create_dir_all(&dir)?;
+        let path = Self::data_path();
+        let tmp = path.with_extension("json.tmp");
+        let data = serde_json::to_string_pretty(self)?;
+        fs::write(&tmp, data)?;
+        fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    pub fn active_conversation_mut(&mut self) -> &mut Conversation {
+        if let Some(id) = self.active_conversation_id.clone() {
+            if let Some(pos) = self.conversations.iter().position(|c| c.id == id) {
+                return &mut self.conversations[pos];
+            }
+        }
+        let conv = Conversation::new();
+        self.active_conversation_id = Some(conv.id.clone());
+        self.conversations.insert(0, conv);
+        &mut self.conversations[0]
+    }
+
+    pub fn active_conversation(&self) -> Option<&Conversation> {
+        let id = self.active_conversation_id.as_ref()?;
+        self.conversations.iter().find(|c| &c.id == id)
+    }
+
+    pub fn ensure_active(&mut self) -> &Conversation {
+        let _ = self.active_conversation_mut();
+        // return immutable ref
+        let id = self.active_conversation_id.clone().unwrap();
+        self.conversations.iter().find(|c| c.id == id).unwrap()
+    }
+
+    pub fn new_conversation(&mut self) -> Conversation {
+        let conv = Conversation::new();
+        self.active_conversation_id = Some(conv.id.clone());
+        self.conversations.insert(0, conv.clone());
+        conv
+    }
+
+    pub fn get_conversation(&self, id: &str) -> Option<Conversation> {
+        self.conversations.iter().find(|c| c.id == id).cloned()
+    }
+
+    pub fn delete_conversation(&mut self, id: &str) -> bool {
+        let before = self.conversations.len();
+        self.conversations.retain(|c| c.id != id);
+        let removed = self.conversations.len() != before;
+        if self.active_conversation_id.as_deref() == Some(id) {
+            self.active_conversation_id = self.conversations.first().map(|c| c.id.clone());
+        }
+        if self.conversations.is_empty() {
+            let conv = Conversation::new();
+            self.active_conversation_id = Some(conv.id.clone());
+            self.conversations.push(conv);
+        }
+        removed
+    }
+
+    pub fn upsert_conversation(&mut self, mut conv: Conversation) {
+        conv.updated_at = now_ts();
+        if let Some(pos) = self.conversations.iter().position(|c| c.id == conv.id) {
+            self.conversations[pos] = conv.clone();
+        } else {
+            self.conversations.insert(0, conv.clone());
+        }
+        self.active_conversation_id = Some(conv.id);
+    }
+}
+
+pub fn now_ts() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    if path == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return home;
+        }
+    }
+    PathBuf::from(path)
+}
+
+pub fn trim_to_chars(input: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in input.chars().enumerate() {
+        if i >= max_chars {
+            out.push_str("\n\n[... content truncated by context limit ...]");
+            return out;
+        }
+        out.push(ch);
+    }
+    out
+}
