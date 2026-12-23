@@ -170,5 +170,6 @@ Notes:
 - DuckDuckGo HTML scraping and some extractors can break or be rate-limited.
 - Local library search is simple token matching over `.md/.txt` (not a vector index).
 - The tool-calling probe assumes OpenAI-compatible tool-call semantics; unsupported servers fall back to streaming. 
+- The frontend is a single `static/app.js` file (no bundler, no ES modules yet). Extracting it into ES modules would be a good future refactor; the backend modules (`src/main.rs`, `src/api.rs`, `src/tools.rs`, `src/storage.rs`) are already separated.
 
 This is an honest, vibecoded project: expect rough edges and prefer small, well-tested changes.
