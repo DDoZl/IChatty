@@ -56,6 +56,7 @@
           </button>
           <button class="btn btn-ghost" id="openConfigBtn">Config</button>
           <button class="btn btn-ghost" id="btnLogs" title="View API and prompt logs">Logs</button>
+          <button class="btn btn-ghost" id="toggleNotifications" aria-pressed="false" title="Enable desktop notifications when replies finish">Notify</button>
           <button class="btn btn-ghost hidden" id="toggleWorkspace" aria-controls="workspaceSidebar" aria-expanded="false" title="Open this chat's project files">Files</button>
         </div>
       </header>
@@ -77,6 +78,7 @@
           </div>
         </div>
       </section>
+      <button class="jump-to-latest hidden" id="jumpToLatest" type="button">↓ Latest response</button>
 
       <footer class="composer-wrap">
         <div class="tool-row">
@@ -118,6 +120,7 @@
       </section>
     </aside>
   </div>
+  <div class="toast-region" id="toastRegion" aria-live="polite" aria-relevant="additions"></div>
 
   <div class="modal hidden" id="configModal">
     <div class="modal-backdrop" id="configBackdrop"></div>

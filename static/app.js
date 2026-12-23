@@ -24,6 +24,9 @@
     workspaceOpen: false,
     workspaceFiles: [],
     selectedWorkspaceFile: null,
+    followOutput: true,
+    outputPendingScroll: false,
+    desktopNotifications: false,
   };
 
   // ---------- Utilities ----------
@@ -42,12 +45,130 @@
 
   function nowSec() { return Math.floor(Date.now() / 1000); }
 
-  function scrollToBottom() {
+  function isChatNearBottom() {
     const chat = $('chat');
+    return chat.scrollHeight - chat.scrollTop - chat.clientHeight < 96;
+  }
+
+  function updateJumpToLatest() {
+    $('jumpToLatest').classList.toggle('hidden', !state.outputPendingScroll);
+  }
+
+  function scrollToBottom(force = false) {
+    const chat = $('chat');
+    if (force) {
+      state.followOutput = true;
+      state.outputPendingScroll = false;
+    }
+    if (!state.followOutput) {
+      updateJumpToLatest();
+      return;
+    }
     chat.scrollTop = chat.scrollHeight;
+    updateJumpToLatest();
+  }
+
+  function followLatestOutput() {
+    state.followOutput = true;
+    state.outputPendingScroll = false;
+    scrollToBottom(true);
+  }
+
+  function handleChatScroll() {
+    if (isChatNearBottom()) {
+      state.followOutput = true;
+      state.outputPendingScroll = false;
+    } else {
+      state.followOutput = false;
+      if (state.generating) state.outputPendingScroll = true;
+    }
+    updateJumpToLatest();
   }
 
   function setStatus(text, kind='') { const el=$('statusLine'); el.textContent = text; el.className = 'muted small' + (kind ? ' status-' + kind : ''); }
+
+  function updateNotificationButton() {
+    const button = $('toggleNotifications');
+    if (!button) return;
+    const supported = 'Notification' in window;
+    button.disabled = !supported;
+    button.classList.toggle('active', state.desktopNotifications);
+    button.setAttribute('aria-pressed', String(state.desktopNotifications));
+    button.textContent = state.desktopNotifications ? 'Notify: On' : 'Notify';
+    button.title = supported
+      ? state.desktopNotifications ? 'Disable desktop notifications' : 'Enable desktop notifications when replies finish'
+      : 'Desktop notifications are not supported in this browser';
+  }
+
+  function initializeNotifications() {
+    try {
+      state.desktopNotifications = localStorage.getItem('ichatty.desktopNotifications') === 'true'
+        && 'Notification' in window
+        && Notification.permission === 'granted';
+    } catch {
+      state.desktopNotifications = false;
+    }
+    updateNotificationButton();
+  }
+
+  function showToast(message, kind = 'info') {
+    const toast = document.createElement('div');
+    toast.className = `app-toast ${kind}`;
+    toast.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+    toast.textContent = message;
+    $('toastRegion').appendChild(toast);
+    setTimeout(() => {
+      toast.classList.add('leaving');
+      setTimeout(() => toast.remove(), 220);
+    }, 5000);
+  }
+
+  async function toggleDesktopNotifications() {
+    if (state.desktopNotifications) {
+      state.desktopNotifications = false;
+      try { localStorage.setItem('ichatty.desktopNotifications', 'false'); } catch {}
+      updateNotificationButton();
+      showToast('Desktop notifications are off.');
+      return;
+    }
+    if (!('Notification' in window)) {
+      showToast('This browser does not support desktop notifications.', 'error');
+      return;
+    }
+    try {
+      const permission = Notification.permission === 'default'
+        ? await Notification.requestPermission()
+        : Notification.permission;
+      state.desktopNotifications = permission === 'granted';
+      try { localStorage.setItem('ichatty.desktopNotifications', String(state.desktopNotifications)); } catch {}
+      updateNotificationButton();
+      showToast(state.desktopNotifications
+        ? 'Desktop notifications are on.'
+        : 'Notification permission was not granted. You can enable it in browser settings.',
+      state.desktopNotifications ? 'success' : 'error');
+    } catch (error) {
+      showToast(`Could not enable notifications: ${error.message || error}`, 'error');
+    }
+  }
+
+  function notifyResponseFinished(conversationId) {
+    const conversation = state.conversations.find(item => item.id === conversationId);
+    const title = conversation && conversation.title ? conversation.title : 'Chat';
+    showToast(`La respuesta terminó${title !== 'Chat' ? ` · ${title}` : ''}.`, 'success');
+    if (!state.desktopNotifications || document.visibilityState !== 'hidden') return;
+    try {
+      const notification = new Notification(`IChatty · ${title}`, {
+        body: 'La respuesta terminó.',
+        tag: `ichatty-${conversationId || 'chat'}`,
+      });
+      notification.onclick = () => {
+        window.focus();
+        notification.close();
+      };
+    } catch (error) {
+      showToast(`Could not show desktop notification: ${error.message || error}`, 'error');
+    }
+  }
 
   const SLASH_COMMANDS = [
     { command: '/web', label: 'Search the web', description: 'Current and general information' },
@@ -141,6 +262,82 @@
   function toolLabel(name) {
     const key = String(name || '').toLowerCase();
     return TOOL_LABELS[key] || String(name || 'Tool');
+  }
+
+  function classifyTask(text) {
+    const value = String(text || '');
+    if (/^\/create\b/i.test(value)) return { kind: 'workspace', status: 'Preparando el workspace de este chat…' };
+    if (/\b(code|coding|program|programa|programar|programación|implement|debug|function|class|código|implementar|depurar|función|archivo|crear|construir|aplicación|app|script|software)\b/i.test(value)) {
+      return { kind: 'coding', status: 'Planificando los cambios de código…' };
+    }
+    if (/\b(search|research|investigate|sources|buscar|busca|investigar|investiga|investigación|fuentes|consulta|información|búsqueda)\b/i.test(value)) {
+      return { kind: 'research', status: 'Preparando la investigación…' };
+    }
+    return { kind: 'general', status: 'Analizando tu solicitud…' };
+  }
+
+  function localizeActivity(message, taskKind = 'general') {
+    const value = String(message || '').trim();
+    const rules = [
+      [/^Thinking\s*\/\s*queued for the local AI/i, () => 'Esperando turno para usar la IA local…'],
+      [/^Generating response/i, () => 'Preparando la respuesta…'],
+      [/^Thinking\.{3}$/i, () => taskKind === 'coding' ? 'Planificando la solución de código…' : 'Analizando tu solicitud…'],
+      [/^Analyzing tool results/i, () => 'Revisando los resultados de las herramientas…'],
+      [/^Searching DuckDuckGo:\s*(.*)$/i, (_, query) => `Buscando en la web: ${query}`],
+      [/^Searching GitHub:\s*(.*)$/i, (_, query) => `Buscando proyectos en GitHub: ${query}`],
+      [/^Searching Wikipedia:\s*(.*)$/i, (_, query) => `Consultando Wikipedia: ${query}`],
+      [/^Searching arXiv:\s*(.*)$/i, (_, query) => `Buscando artículos en arXiv: ${query}`],
+      [/^Searching documentation:\s*(.*)$/i, (_, query) => `Buscando documentación: ${query}`],
+      [/^Searching local library:\s*(.*)$/i, (_, query) => `Buscando en la biblioteca local: ${query}`],
+      [/^Searching (\d+) sources in parallel:\s*(.*)$/i, (_, count, query) => `Investigando en ${count} fuentes: ${query}`],
+      [/^No results, retrying with:\s*(.*)$/i, (_, query) => `Refinando la búsqueda: ${query}`],
+      [/^Reading source\s+(S\d+):\s*(.*)$/i, (_, id, title) => `Leyendo fuente ${id}: ${title}`],
+      [/^Reading README:\s*(.*)$/i, (_, repo) => `Leyendo el README de ${repo}…`],
+      [/^Reading page:\s*(.*)$/i, (_, url) => `Leyendo la página: ${url}`],
+    ];
+    for (const [pattern, format] of rules) {
+      const match = value.match(pattern);
+      if (match) return format(...match);
+    }
+    return value;
+  }
+
+  function toolActivity(name, status, query = '') {
+    const key = String(name || '').toLowerCase();
+    const labels = {
+      web_search: 'Buscando en la web',
+      github_search: 'Buscando en GitHub',
+      wikipedia_search: 'Consultando Wikipedia',
+      arxiv_search: 'Buscando artículos en arXiv',
+      docs_search: 'Buscando documentación',
+      read_url: 'Leyendo una página',
+      search_arbol: 'Buscando en la biblioteca local',
+      multi_search: 'Investigando en varias fuentes',
+      workspace_list: 'Revisando los archivos del proyecto',
+      workspace_read: 'Leyendo un archivo del proyecto',
+      workspace_write: 'Creando o editando archivos del proyecto',
+      propose_cmd: 'Preparando un comando para confirmar',
+    };
+    const label = labels[key] || `Ejecutando ${toolLabel(key)}`;
+    if (status === 'done') {
+      const completed = {
+        web_search: 'Resultados web listos; analizándolos…',
+        github_search: 'Resultados de GitHub listos; comparándolos…',
+        wikipedia_search: 'Información de Wikipedia lista; revisándola…',
+        arxiv_search: 'Artículos reunidos; revisando los resultados…',
+        docs_search: 'Documentación reunida; revisando los resultados…',
+        read_url: 'Página leída; analizando su contenido…',
+        search_arbol: 'Resultados locales listos; revisándolos…',
+        multi_search: 'Fuentes reunidas; comparando resultados…',
+        workspace_list: 'Archivos del proyecto revisados.',
+        workspace_read: 'Archivo leído; preparando cambios…',
+        workspace_write: 'Archivos del proyecto actualizados.',
+        propose_cmd: 'Comando listo para que lo revises.',
+      };
+      return completed[key] || 'Herramienta terminada; revisando resultados…';
+    }
+    const detail = String(query || '').trim().slice(0, 120);
+    return detail ? `${label}: ${detail}` : `${label}…`;
   }
 
   // ---------- Assistants / avatars ----------
@@ -622,12 +819,24 @@
     for (const c of state.conversations) {
       const item = document.createElement('div');
       item.className = 'history-item' + (c.id === state.activeId ? ' active' : '');
+      item.dataset.id = c.id;
       item.title = c.title || 'Chat';
 
       const title = document.createElement('div');
       title.className = 'history-title';
       title.textContent = c.title || 'New chat';
       title.onclick = () => openConversation(c.id);
+
+      const rename = document.createElement('button');
+      rename.className = 'history-rename';
+      rename.type = 'button';
+      rename.textContent = '✎';
+      rename.title = 'Rename chat';
+      rename.setAttribute('aria-label', `Rename ${c.title || 'chat'}`);
+      rename.onclick = (ev) => {
+        ev.stopPropagation();
+        beginRenameConversation(c);
+      };
 
       const del = document.createElement('button');
       del.className = 'history-del';
@@ -652,10 +861,85 @@
       };
 
       item.appendChild(title);
+      item.appendChild(rename);
       item.appendChild(del);
       list.appendChild(item);
     }
     updateChatBar();
+  }
+
+  function beginRenameConversation(conversation) {
+    const item = [...$('historyList').querySelectorAll('.history-item')]
+      .find(row => row.dataset.id === conversation.id);
+    if (!item) return;
+
+    const input = document.createElement('input');
+    input.className = 'history-title-input';
+    input.type = 'text';
+    input.maxLength = 80;
+    input.value = conversation.title || '';
+    input.setAttribute('aria-label', 'Chat title');
+
+    const save = document.createElement('button');
+    save.className = 'history-edit-action save';
+    save.type = 'button';
+    save.textContent = '✓';
+    save.title = 'Save title';
+    save.setAttribute('aria-label', 'Save chat title');
+
+    const cancel = document.createElement('button');
+    cancel.className = 'history-edit-action';
+    cancel.type = 'button';
+    cancel.textContent = '×';
+    cancel.title = 'Cancel';
+    cancel.setAttribute('aria-label', 'Cancel renaming');
+
+    const cancelEdit = () => renderHistory();
+    const saveEdit = async () => {
+      if (save.disabled) return;
+      const title = input.value.trim();
+      if (!title) {
+        input.setCustomValidity('Enter a chat title.');
+        input.reportValidity();
+        return;
+      }
+      save.disabled = true;
+      cancel.disabled = true;
+      try {
+        const result = await api(`/api/history/${encodeURIComponent(conversation.id)}/title`, {
+          method: 'POST',
+          body: JSON.stringify({ title }),
+        });
+        const local = state.conversations.find(entry => entry.id === conversation.id);
+        if (local) {
+          local.title = result.title;
+          local.title_custom = true;
+        }
+        if (state.activeId === conversation.id) updateChatBar();
+        renderHistory();
+        setStatus('Chat renamed.');
+      } catch (error) {
+        save.disabled = false;
+        cancel.disabled = false;
+        setStatus(`Could not rename chat: ${error.message || error}`);
+        input.focus();
+      }
+    };
+
+    input.addEventListener('input', () => input.setCustomValidity(''));
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        saveEdit();
+      } else if (event.key === 'Escape') {
+        cancelEdit();
+      }
+    });
+    save.addEventListener('click', saveEdit);
+    cancel.addEventListener('click', cancelEdit);
+    item.replaceChildren(input, save, cancel);
+    input.focus();
+    input.select();
   }
 
   async function openConversation(id) {
@@ -665,6 +949,8 @@
     }
     // Never carry token counters across chats.
     resetSessionTokensForChat(id);
+    state.followOutput = true;
+    state.outputPendingScroll = false;
     state.selectedWorkspaceFile = null;
     const data = await api(`/api/history/${encodeURIComponent(id)}`);
     const conv = data.conversation;
@@ -680,6 +966,7 @@
     }));
     renderHistory();
     renderMessages();
+    scrollToBottom(true);
     showWorkspacePreviewMessage('Select a file to preview it here.');
     await refreshWorkspace();
     setStatus('Ready');
@@ -687,10 +974,13 @@
 
   async function persistActiveConversation() {
     if (!state.activeId) return;
-    const title = deriveTitle(state.messages);
+    const existing = activeConversation();
+    const titleCustom = !!(existing && existing.title_custom);
+    const title = titleCustom ? existing.title : deriveTitle(state.messages);
     const conv = {
       id: state.activeId,
       title,
+      title_custom: titleCustom,
       created_at: activeConversation()?.created_at || nowSec(),
       updated_at: nowSec(),
       messages: state.messages.map(m => ({
@@ -707,7 +997,7 @@
       await api('/api/history', { method: 'POST', body: JSON.stringify({ conversation: conv }) });
       // update local list entry
       const idx = state.conversations.findIndex(c => c.id === conv.id);
-      const summary = { id: conv.id, title: conv.title, created_at: conv.created_at, updated_at: conv.updated_at, message_count: conv.messages.length };
+      const summary = { id: conv.id, title: conv.title, title_custom: conv.title_custom, created_at: conv.created_at, updated_at: conv.updated_at, message_count: conv.messages.length };
       if (idx >= 0) state.conversations[idx] = summary; else state.conversations.unshift(summary);
       state.conversations.sort((a,b) => (b.updated_at||0)-(a.updated_at||0));
       renderHistory();
@@ -741,6 +1031,8 @@
     const conv = data.conversation;
     state.activeId = conv.id;
     state.messages = [];
+    state.followOutput = true;
+    state.outputPendingScroll = false;
     resetSessionTokensForChat(state.activeId);
     await loadHistory();
     state.activeId = conv.id;
@@ -753,6 +1045,8 @@
   // ---------- Rendering ----------
   function renderMessages() {
     const wrap = $('messages');
+    const chat = $('chat');
+    const previousScrollTop = chat.scrollTop;
     wrap.innerHTML = '';
 
     if (!state.messages.length) {
@@ -773,7 +1067,23 @@
       wrap.appendChild(renderMessage(m, i));
     }
     updateChatBar();
-    scrollToBottom();
+    if (state.followOutput) scrollToBottom();
+    else {
+      chat.scrollTop = previousScrollTop;
+      updateJumpToLatest();
+    }
+  }
+
+  function createActivityIndicator(text) {
+    const activity = document.createElement('div');
+    activity.className = 'assistant-activity';
+    const pulse = document.createElement('span');
+    pulse.className = 'assistant-activity-pulse';
+    const label = document.createElement('span');
+    label.className = 'assistant-activity-text';
+    label.textContent = text;
+    activity.append(pulse, label);
+    return activity;
   }
 
   function renderMessage(m, idx) {
@@ -798,6 +1108,10 @@
       meta.appendChild(label);
     }
     el.appendChild(meta);
+
+    if (m.role === 'assistant' && m.streaming && m.activityStatus) {
+      el.appendChild(createActivityIndicator(m.activityStatus));
+    }
 
     if (m.role === 'assistant' && m.reasoning && state.showReasoning) {
       const details = document.createElement('details');
@@ -935,6 +1249,17 @@
     const wrap = $('messages');
     let el = wrap.querySelector(`.msg[data-idx="${idx}"]`);
     if (!el) { renderMessages(); return; }
+    let activity = el.querySelector('.assistant-activity');
+    if (m.streaming && m.activityStatus) {
+      if (!activity) {
+        activity = createActivityIndicator(m.activityStatus);
+        el.querySelector('.msg-meta').insertAdjacentElement('afterend', activity);
+      } else {
+        activity.querySelector('.assistant-activity-text').textContent = m.activityStatus;
+      }
+    } else if (activity) {
+      activity.remove();
+    }
     // Update reasoning
     let details = el.querySelector('.reasoning');
     if (m.reasoning && state.showReasoning) {
@@ -1068,6 +1393,7 @@
     if (!slash && state.searchMode && state.searchMode !== 'auto') {
       $('prompt').value = '';
       autoGrow();
+      followLatestOutput();
       state.messages.push({ role: 'user', content: text });
       renderMessages();
       setGenerating(true);
@@ -1116,6 +1442,7 @@
     autoGrow();
 
     // Add user message
+    followLatestOutput();
     state.messages.push({ role: 'user', content: text });
     renderMessages();
 
@@ -1195,12 +1522,22 @@
       .filter(m => m.role === 'user' || m.role === 'assistant')
       .map(m => ({ role: m.role, content: m.content || '' }));
 
-    const assistantMsg = { role: 'assistant', content: '', reasoning: '', reasoningStreaming: false, streaming: true };
+    const lastUser = [...state.messages].reverse().find(message => message.role === 'user');
+    const task = classifyTask(lastUser && lastUser.content);
+    const assistantMsg = {
+      role: 'assistant',
+      content: '',
+      reasoning: '',
+      reasoningStreaming: false,
+      streaming: true,
+      activityKind: task.kind,
+      activityStatus: task.status,
+    };
     state.messages.push(assistantMsg);
     renderMessages();
 
     setGenerating(true);
-    setStatus('Contacting the local AI server...');
+    setStatus(task.status, 'thinking');
     state.abortController = new AbortController();
 
     let gotAny = false;
@@ -1223,7 +1560,9 @@
         throw new Error(txt || `HTTP ${res.status}`);
       }
 
-      setStatus('Waiting for the local AI response...', 'thinking');
+      assistantMsg.activityStatus = 'Esperando la respuesta de la IA local…';
+      setStatus(assistantMsg.activityStatus, 'thinking');
+      updateLastAssistantInDOM();
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -1248,12 +1587,14 @@
       }
     } catch (e) {
       if (e.name === 'AbortError') {
+        assistantMsg.cancelled = true;
         if (!assistantMsg.content && !assistantMsg.reasoning) {
           assistantMsg.content = '_Generation stopped._';
         } else {
           assistantMsg.content += '\n\n_[Generation stopped]_';
         }
       } else {
+        assistantMsg.failed = true;
         assistantMsg.content = (assistantMsg.content ? assistantMsg.content + '\n\n' : '') + `Error: ${e.message || e}`;
       }
     } finally {
@@ -1267,6 +1608,9 @@
         setStatus('Ready');
         updateLastAssistantInDOM();
         if (persistAfter) await persistActiveConversation();
+        if (assistantMsg.completed && !assistantMsg.failed && !assistantMsg.cancelled) {
+          notifyResponseFinished(targetChatId);
+        }
       }
       refreshHealth();
     }
@@ -1290,12 +1634,22 @@
     switch (eventName) {
       case 'status': {
         const text = data.message || data.status || '';
-        if (text) setStatus(text, data.phase === 'thinking' ? 'thinking' : (data.phase === 'search' || data.phase === 'reading' ? 'research' : ''));
+        if (text) {
+          assistantMsg.activityStatus = localizeActivity(text, assistantMsg.activityKind);
+          setStatus(assistantMsg.activityStatus, data.phase === 'thinking' ? 'thinking' : (data.phase === 'search' || data.phase === 'reading' ? 'research' : ''));
+          updateLastAssistantInDOM();
+        }
         break;
       }
       case 'delta': {
         const chunk = data.content || '';
         if (chunk) {
+          if (!assistantMsg.content) {
+            assistantMsg.activityStatus = assistantMsg.activityKind === 'coding'
+              ? 'Escribiendo código y explicación…'
+              : 'Redactando la respuesta…';
+            setStatus(assistantMsg.activityStatus, 'thinking');
+          }
           assistantMsg.content += chunk;
           updateLastAssistantInDOM();
         }
@@ -1304,6 +1658,8 @@
       case 'reasoning': {
         const chunk = data.content || '';
         if (chunk) {
+          assistantMsg.activityStatus = 'Organizando el razonamiento…';
+          setStatus(assistantMsg.activityStatus, 'thinking');
           assistantMsg.reasoning = (assistantMsg.reasoning || '') + chunk;
           assistantMsg.reasoningStreaming = true;
           updateLastAssistantInDOM();
@@ -1325,16 +1681,19 @@
         const name = data.name || data.tool || 'tool';
         const status = data.status || '';
         if (status === 'running') {
-          setStatus(`Tool: ${name}...`, 'research');
-          assistantMsg._toolLive = assistantMsg._toolLive || { kind: name, query: data.query || '', status: `Executing ${name}...`, steps: [], sources: [], items: [], done:false };
-          assistantMsg._toolLive.status = `Executing ${name}...`;
+          const activity = toolActivity(name, 'running', data.query || data.url);
+          assistantMsg.activityStatus = activity;
+          setStatus(activity, 'research');
+          assistantMsg._toolLive = assistantMsg._toolLive || { kind: name, query: data.query || '', status: activity, steps: [], sources: [], items: [], done:false };
+          assistantMsg._toolLive.status = activity;
           if (data.query) assistantMsg._toolLive.query = data.query;
           if (data.url) assistantMsg._toolLive.steps.push({ message: `Opening: ${name}`, url: data.url, phase: 'search' });
           assistantMsg.investigation = assistantMsg._toolLive;
         } else if (status === 'done') {
-          setStatus(`Tool ${name} ready`);
+          assistantMsg.activityStatus = toolActivity(name, 'done');
+          setStatus(assistantMsg.activityStatus, 'research');
           if (assistantMsg._toolLive) {
-            assistantMsg._toolLive.status = `Tool ${name} completed`;
+            assistantMsg._toolLive.status = assistantMsg.activityStatus;
             assistantMsg._toolLive.done = true;
             assistantMsg._toolLive.result = data.result || '';
           }
@@ -1344,7 +1703,12 @@
         break;
       }
       case 'meta': {
-        if (data.note) setStatus(data.note);
+        if (data.note) {
+          assistantMsg.activityStatus = data.note.startsWith('Workspace ready:')
+            ? 'Workspace listo; preparando la respuesta…'
+            : localizeActivity(data.note, assistantMsg.activityKind);
+          setStatus(assistantMsg.activityStatus);
+        }
         if (data.note && data.note.startsWith('Workspace ready:')) {
           state.workspaceAvailable = true;
           $('workspaceFileCount').textContent = 'Workspace';
@@ -1374,12 +1738,18 @@
       }
       case 'error': {
         const msg = data.message || 'Unknown error';
+        assistantMsg.failed = true;
+        assistantMsg.activityStatus = 'La respuesta encontró un error.';
+        setStatus(assistantMsg.activityStatus, 'error');
         assistantMsg.content += (assistantMsg.content ? '\n\n' : '') + `Error: ${msg}`;
         updateLastAssistantInDOM();
         break;
       }
       case 'done': {
         if (data.usage) updateTokenStats(data.usage, state.currentStreamChatId);
+        assistantMsg.completed = !data.error && data.ok !== false;
+        if (data.error || data.ok === false) assistantMsg.failed = true;
+        assistantMsg.activityStatus = '';
         assistantMsg.reasoningStreaming = false;
         updateLastAssistantInDOM();
         break;
@@ -1429,6 +1799,9 @@
     });
     $('toggleThinking').addEventListener('click', () => toggleUiPreference('showReasoning'));
     $('toggleActivity').addEventListener('click', () => toggleUiPreference('showActivity'));
+    $('toggleNotifications').addEventListener('click', toggleDesktopNotifications);
+    $('chat').addEventListener('scroll', handleChatScroll, { passive: true });
+    $('jumpToLatest').addEventListener('click', followLatestOutput);
 
     $('newChatBtn').addEventListener('click', createNewChat);
 
@@ -1614,6 +1987,7 @@
       state.showActivity = localStorage.getItem('ichatty.showActivity') !== 'false';
     } catch {}
     updateVisibilityButtons();
+    initializeNotifications();
     if (window.innerWidth <= 860) $('app').classList.add('sidebar-hidden');
     bindEvents();
     autoGrow();
@@ -1648,8 +2022,9 @@
   async function runInvestigationUI(cmd, arg, msgObj) {
     const kindMap = { gh: 'github', wiki: 'wikipedia' };
     const kind = kindMap[cmd] || cmd;
-    msgObj.investigation = msgObj.investigation || { kind, query: arg, status: 'Starting...', steps: [], sources: [], items: [] };
-    msgObj.investigation.status = 'Starting investigation...';
+    msgObj.investigation = msgObj.investigation || { kind, query: arg, status: 'Preparando la investigación…', steps: [], sources: [], items: [] };
+    msgObj.investigation.status = 'Preparando la investigación…';
+    const taskKind = classifyTask(arg).kind;
     renderMessages();
 
     const res = await fetch('/api/investigate', {
@@ -1677,7 +2052,7 @@
         const evt = parseSSEEvent(rawEvent);
         if (!evt) continue;
         if (evt.event === 'status') {
-          const msg = evt.data.message || 'Working...';
+          const msg = localizeActivity(evt.data.message || 'Working...', taskKind);
           msgObj.investigation.status = msg;
           msgObj.investigation.steps.push({ message: msg, url: evt.data.url || null, phase: evt.data.phase || '' });
           setStatus(msg, 'research');
@@ -1689,15 +2064,15 @@
           msgObj.investigation.sources.push(evt.data);
           renderMessages();
         } else if (evt.event === 'source_error') {
-          msgObj.investigation.steps.push({ message: `Error reading ${evt.data.url || ''}: ${evt.data.error || ''}`, url: evt.data.url || null, phase: 'error' });
+          msgObj.investigation.steps.push({ message: `Error al leer ${evt.data.url || ''}: ${evt.data.error || ''}`, url: evt.data.url || null, phase: 'error' });
           renderMessages();
         } else if (evt.event === 'error') {
           throw new Error(evt.data.message || 'Research error');
         } else if (evt.event === 'done') {
           finalResult = evt.data;
-          msgObj.investigation.status = 'Research complete';
+          msgObj.investigation.status = 'Investigación terminada.';
           msgObj.investigation.done = true;
-          setStatus('Research complete');
+          setStatus('Investigación terminada.');
           renderMessages();
         }
       }

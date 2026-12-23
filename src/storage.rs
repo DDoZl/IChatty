@@ -109,6 +109,8 @@ pub struct ChatMessage {
 pub struct Conversation {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub title_custom: bool,
     pub created_at: u64,
     pub updated_at: u64,
     pub messages: Vec<ChatMessage>,
@@ -120,6 +122,7 @@ impl Conversation {
         Self {
             id: Uuid::new_v4().to_string(),
             title: "New chat".to_string(),
+            title_custom: false,
             created_at: now,
             updated_at: now,
             messages: Vec::new(),
@@ -350,5 +353,18 @@ mod tests {
         config.api_url = "http://localhost:9000/v1".to_string();
         assert!(!migrate_default_api_url(&mut config));
         assert_eq!(config.api_url, "http://localhost:9000/v1");
+    }
+
+    #[test]
+    fn existing_conversations_default_to_automatic_titles() {
+        let legacy = serde_json::json!({
+            "id": "chat-id",
+            "title": "Existing chat",
+            "created_at": 1,
+            "updated_at": 1,
+            "messages": []
+        });
+        let conversation: Conversation = serde_json::from_value(legacy).unwrap();
+        assert!(!conversation.title_custom);
     }
 }

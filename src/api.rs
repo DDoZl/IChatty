@@ -466,6 +466,7 @@ pub async fn list_history(State(state): State<AppState>) -> impl IntoResponse {
             json!({
                 "id": c.id,
                 "title": c.title,
+                "title_custom": c.title_custom,
                 "created_at": c.created_at,
                 "updated_at": c.updated_at,
                 "message_count": c.messages.len(),
@@ -506,6 +507,39 @@ pub async fn save_history(State(state): State<AppState>, Json(payload): Json<Sav
     st.upsert_conversation(payload.conversation);
     let _ = st.save();
     Json(json!({"ok": true}))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RenameHistoryReq {
+    pub title: String,
+}
+
+pub async fn rename_history(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<RenameHistoryReq>,
+) -> Response {
+    let title: String = payload
+        .title
+        .trim()
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(80)
+        .collect();
+    if title.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "Title must not be empty"}))).into_response();
+    }
+
+    let mut st = state.storage.lock().await;
+    let Some(conversation) = st.conversations.iter_mut().find(|conversation| conversation.id == id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "Conversation not found"}))).into_response();
+    };
+    conversation.title = title.clone();
+    conversation.title_custom = true;
+    if let Err(error) = st.save() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": error.to_string()}))).into_response();
+    }
+    Json(json!({"ok": true, "title": title})).into_response()
 }
 
 pub async fn new_chat(State(state): State<AppState>) -> impl IntoResponse {

@@ -14,11 +14,13 @@ The app is a native Rust binary (Axum) that serves an embedded web UI, proxies c
 - **Automatic tool-calling loop** (server-side) when the model supports OpenAI-style tool calls; falls back to direct streaming when it doesn't.
 - **Workspace-aware coding tools**: create a per-chat project folder with `/create`; the model can list, read, and write files there. A right-hand file explorer opens automatically, with a read-only preview; shell commands require explicit confirmation.
 - **Slash-command picker** with keyboard navigation, plus independent toggles for reasoning and tool activity.
+- **Live task progress** while the assistant thinks, researches, or changes workspace files; scrolling up pauses follow-to-bottom and offers a jump-to-latest button.
+- **Completion notifications** in the app, with optional browser/desktop notifications, and editable conversation titles in history.
 - **Parallel multi-source research** to gather evidence from configured sources concurrently.
 - **Search mode** configurable (auto/web/github/wikipedia/arxiv/docs/arbol/multi) in the Configuration modal.
 - **Local library search** (`/arbol`) over `.md` and `.txt` files in a configured folder.
 - **Command planning/execution with confirmation** (`/cmd` plans; execution happens only after an explicit UI action).
-- **Conversation history** stored locally (create/list/load/delete), with isolated context: each chat sends only its own messages to the model, and token counters are tracked per chat and reset on switch.
+- **Conversation history** stored locally (create/list/load/rename/delete), with isolated context: each chat sends only its own messages to the model, and token counters are tracked per chat and reset on switch.
 - **Assistant profiles** (name, system prompt, and photo/emoji; editable in the UI, persisted locally, shown beside assistant messages).
 - **Basic observability**: health check, per-chat token stats (from model usage), a chat context bar showing the active chat's title/message/token counts, and an in-memory API log split by chat.
 

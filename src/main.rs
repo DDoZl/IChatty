@@ -62,6 +62,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/workspace/read", post(api::workspace_read))
         .route("/api/history", get(api::list_history).post(api::save_history))
         .route("/api/history/:id", get(api::get_history).delete(api::delete_history))
+        .route("/api/history/:id/title", post(api::rename_history))
         .route("/api/new_chat", post(api::new_chat))
         .route("/api/logs", get(api::get_logs))
         .fallback(static_handler)
