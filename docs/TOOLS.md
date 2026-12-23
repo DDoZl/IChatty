@@ -90,11 +90,16 @@ Notes:
 
 ### `/cmd <command>` (plan/execute with confirmation)
 - **Plan endpoint**: `POST /api/tools/cmd/plan` `{ "command": string }` -> `tools::plan_cmd`.
-- **Execute endpoint**: `POST /api/tools/cmd/exec` `{ "command": string }` -> `tools::exec_cmd`.
+- **Execute endpoint**: `POST /api/tools/cmd/exec` `{ "command": string }` -> `tools::exec_cmd`. The command runs with the current conversation's workspace folder as cwd (if it exists, created via `/create`).
 - **Behavior**:
   - Planning returns `{ command, shell: "bash -lc", note }` and does not run anything.
   - Execution runs locally with `bash -lc`, **30s timeout**, kills on timeout, and trims stdout/stderr to 8000 chars.
 - **Safety**: execution must only be triggered after explicit user confirmation in the UI. Treat commands as untrusted input.
+
+### `/create` (workspace folder for the chat)
+- **Endpoint**: handled server-side in `api.rs::maybe_run_slash_tool` (slash command, no HTTP route).
+- **Behavior**: creates a workspace folder for the current conversation at `Storage::workspace_dir(chat_id)` (under the data dir, `workspaces/<chat_id>`) and returns its path in the `[TOOL CONTEXT]` block.
+- **Command execution cwd**: `POST /api/tools/cmd/exec` resolves the current conversation's workspace folder (if it exists) and runs commands with that folder as the working directory. For Python, `python3 hola.py` then runs inside the folder.
 
 ## Model tool-calling names
 
@@ -138,7 +143,7 @@ Adding a tool usually touches several places. Use this checklist:
    - Keep argument names simple and consistent (`query`, `url`, etc.).
 
 5. **Update the UI (`static/app.js`, `static/index.html`)**
-   - Add a button/chip, quick prompt, and/or search-mode option.
+   - Add a slash command (e.g. `/create`) to the datalist in the composer and document it.
    - Handle rendering of results/sources if the tool has a special shape.
 
 6. **Document it**

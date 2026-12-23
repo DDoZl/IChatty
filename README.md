@@ -11,9 +11,9 @@ The app is a native Rust binary (Axum) that serves an embedded web UI, proxies c
 - **PS4 LLM proxy** via OpenAI-compatible `POST /v1/chat/completions`.
 - **SSE streaming** of model output to the browser.
 - **Tool-augmented research** with evidence sources labeled `[S1]`, `[S2]`, etc.
-  - Built-in tools: `/web`, `/gh`, `/wiki`, `/arxiv`, `/docs`, `/url`, `/arbol`, `/multi`, `/cmd` (plan only).
+  - Built-in tools (slash commands): `/web`, `/gh`, `/wiki`, `/arxiv`, `/docs`, `/url`, `/arbol`, `/multi`, `/cmd` (plan only), `/create`.
 - **Automatic tool-calling loop** (server-side) when the model supports OpenAI-style tool calls; falls back to direct streaming when it doesn't.
-- **Forced search modes** from the UI (auto/web/github/wikipedia/arxiv/docs/arbol/multi).
+- **Search mode** configurable (auto/web/github/wikipedia/arxiv/docs/arbol/multi) in the Configuration modal.
 - **Local library search** (`/arbol`) over `.md` and `.txt` files in a configured folder.
 - **Command planning/execution with confirmation** (`/cmd` plans; execution happens only after an explicit UI action).
 - **Conversation history** stored locally (create/list/load/delete).
@@ -75,12 +75,13 @@ cargo build --release
 
 ## Configuration
 
-You can configure the app from the UI (top bar / sidebar) or by editing the stored config file.
+You can configure the app from the UI (Configuration modal) or by editing the stored config file.
 
 - **PS4 API URL**: OpenAI-compatible base URL, default `http://192.168.1.9:8080/v1`.
 - **Library path** (for `/arbol`): default `~/Documents/AI_Library`.
 - **System profile**: selectable/editable prompt profiles.
 - **Search mode**: `auto`, `web`, `github`, `wikipedia`, `arxiv`, `docs`, `arbol`, `multi`.
+- **Reasoning mode**: `auto` (model decides), `off` (never), `on` (force thinking).
 - **Multi-source list**: used by `/multi` and multi search (default: web, wikipedia, github, docs).
 
 Configuration and history are persisted to:
@@ -104,13 +105,14 @@ Configuration and history are persisted to:
   - `/arbol <query>` - search local `.md/.txt` library.
   - `/multi <query>` - combine multiple sources.
   - `/cmd <command>` - **plan** a local shell command (does not execute). The UI shows a confirmation step; only then is `/api/tools/cmd/exec` called.
+  - `/create` - create a workspace folder for the current chat. Commands executed via `/api/tools/cmd/exec` then run with that folder as the working directory (e.g. `python3 hola.py` runs inside the folder).
 
 The assistant is instructed to answer using tool evidence and cite sources as `[S1]`, `[S2]`, etc.
 
 ## Data & logs
 
 - **Persistent**: `~/.local/share/ps4-ai/storage.json` (config + conversations).
-- **In-memory only**: `/api/logs` keeps a ring buffer (max 200 entries) of recent request/response metadata for debugging. It is cleared on restart and can be cleared from the UI.
+- **In-memory only**: `/api/logs` keeps a ring buffer (max 200 entries) of recent request/response metadata for debugging. Entries are split by `chat_id`; they cannot be cleared (deleting a chat removes its logs).
 
 ## Safety notes
 

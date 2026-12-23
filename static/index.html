@@ -3,17 +3,17 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>ps4-ai · Local Assistant</title>
+  <title>Local Assistant</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
   <div class="app" id="app">
-    <aside class="sidebar">
+    <aside class="sidebar" id="sidebar">
       <div class="brand">
-        <div class="logo">PS4</div>
+        <div class="logo">◆</div>
         <div class="brand-text">
-          <div class="brand-title">ps4-ai</div>
-          <div class="brand-sub">Local Garlic LLM</div>
+          <div class="brand-title">Local Assistant</div>
+          <div class="brand-sub">Private · Local</div>
         </div>
       </div>
 
@@ -22,30 +22,6 @@
       <div class="panel">
         <div class="panel-title">History</div>
         <div class="history-list" id="historyList"></div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-title">Study library</div>
-        <label class="field-label" for="libraryPath">Local path (.md / .txt)</label>
-        <div class="row gap">
-          <input id="libraryPath" class="input" type="text" placeholder="~/Documents/AI_Library" />
-          <button class="btn btn-ghost" id="saveLibraryBtn" title="Save path">Save</button>
-        </div>
-        <div class="hint">Used with /arbol and tool calling.</div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-title">System prompt (profile)</div>
-        <label class="field-label" for="profileName">Name</label>
-        <input id="profileName" class="input" type="text" placeholder="Profile name" />
-        <label class="field-label" for="profilePrompt" style="margin-top:8px;">System prompt</label>
-        <textarea id="profilePrompt" class="input" rows="5" style="width:100%; resize:vertical; min-height:90px;"></textarea>
-        <div class="row gap" style="margin-top:8px; flex-wrap:wrap;">
-          <button class="btn btn-ghost" id="saveProfileBtn">Save profile</button>
-          <button class="btn btn-ghost" id="newProfileBtn">New</button>
-          <button class="btn btn-ghost" id="delProfileBtn">Delete</button>
-        </div>
-        <div class="hint">Sent as a <code>system</code> message (stable prefix for caching). Keep it short and clear.</div>
       </div>
 
       <div class="panel stats">
@@ -64,11 +40,7 @@
     <main class="main">
       <header class="topbar">
         <div class="topbar-left">
-          <div class="field-inline">
-            <label for="ps4Url">PS4 API</label>
-            <input id="ps4Url" class="input input-url" type="text" spellcheck="false" placeholder="http://192.168.1.9:8080/v1" />
-            <button class="btn btn-ghost" id="saveUrlBtn">Save</button>
-          </div>
+          <button class="btn btn-ghost" id="toggleSidebar" title="Toggle sidebar">☰</button>
         </div>
         <div class="topbar-right">
           <div class="health" id="healthBadge" title="PS4 status">
@@ -76,23 +48,7 @@
             <span id="healthText">Checking...</span>
           </div>
           <div class="model-pill" id="modelPill" title="Model detected on PS4">Model: <span id="modelName">-</span></div>
-          <div class="field-inline">
-            <label for="profileSelect">Profile</label>
-            <select id="profileSelect" class="input select"></select>
-          </div>
-          <div class="field-inline">
-            <label for="searchMode">Search</label>
-            <select id="searchMode" class="input select">
-              <option value="auto">Auto (tools)</option>
-              <option value="web">Web (DuckDuckGo)</option>
-              <option value="github">GitHub</option>
-              <option value="wikipedia">Wikipedia</option>
-              <option value="arxiv">arXiv</option>
-              <option value="docs">Docs</option>
-              <option value="arbol">Local library</option>
-              <option value="multi">Multi-source</option>
-            </select>
-          </div>
+          <button class="btn btn-ghost" id="openConfigBtn">Config</button>
           <button class="btn btn-ghost" id="btnLogs" title="View API and prompt logs">Logs</button>
         </div>
       </header>
@@ -101,43 +57,92 @@
         <div class="messages" id="messages">
           <div class="empty-state" id="emptyState">
             <div class="empty-icon">◆</div>
-            <h1>ps4-ai</h1>
+            <h1>Local Assistant</h1>
             <p>A local assistant connected to your PS4 with Garlic LLM. Fast, private, and equipped with tools.</p>
-            <div class="quick-cards">
-              <button class="quick-card" data-prompt="/web what's new in Rust 1.80"><span class="cmd-prefix">/web</span> Search the web</button>
-              <button class="quick-card" data-prompt="/gh rust axum sse example"><span class="cmd-prefix">/gh</span> Search GitHub</button>
-              <button class="quick-card" data-prompt="/wiki Python programming language"><span class="cmd-prefix">/wiki</span> Wikipedia</button>
-              <button class="quick-card" data-prompt="/multi latest RAG techniques for local LLMs"><span class="cmd-prefix">/multi</span> Research across sources</button>
-            </div>
           </div>
         </div>
       </section>
 
       <footer class="composer-wrap">
         <div class="tool-row">
-          <div class="tool-left">
-            <button class="chip" id="btnToolWeb" title="Insert /web (web search)">/web</button>
-            <button class="chip" id="btnToolGh" title="Insert /gh (GitHub search)">/gh</button>
-            <button class="chip" id="btnToolWiki" title="Insert /wiki (Wikipedia)">/wiki</button>
-            <button class="chip" id="btnToolArxiv" title="Insert /arxiv (arXiv papers)">/arxiv</button>
-            <button class="chip" id="btnToolDocs" title="Insert /docs (documentation)">/docs</button>
-            <button class="chip" id="btnToolUrl" title="Insert /url (read a web page)">/url</button>
-            <button class="chip" id="btnToolArbol" title="Insert /arbol (search local library)">/arbol</button>
-            <button class="chip" id="btnToolMulti" title="Insert /multi (multi-source research)">/multi</button>
-            <button class="chip" id="btnToolCmd" title="Insert /cmd (propose a local command)">/cmd</button>
-            <button class="chip chip-toggle" id="btnThink" aria-pressed="false" title="Enable reasoning (enable_thinking)">Think</button>
-          </div>
           <div class="tool-right">
             <span class="muted small" id="statusLine">Ready</span>
           </div>
         </div>
         <div class="composer">
-          <textarea id="prompt" class="prompt" rows="1" placeholder="Write a message... (Enter to send, Shift+Enter for a new line)"></textarea>
+          <textarea id="prompt" class="prompt" rows="1" placeholder="Write a message... (Enter to send, Shift+Enter for a new line)" list="slashCommands"></textarea>
           <button class="btn btn-send" id="sendBtn">Send</button>
         </div>
         <div class="composer-hint">The PS4 handles one request at a time. Web, URL, and local library contexts are trimmed to 12,000 characters.</div>
       </footer>
     </main>
+  </div>
+
+  <datalist id="slashCommands">
+    <option value="/web"></option>
+    <option value="/gh"></option>
+    <option value="/url"></option>
+    <option value="/arbol"></option>
+    <option value="/wiki"></option>
+    <option value="/arxiv"></option>
+    <option value="/docs"></option>
+    <option value="/multi"></option>
+    <option value="/cmd"></option>
+    <option value="/create"></option>
+  </datalist>
+
+  <div class="modal hidden" id="configModal">
+    <div class="modal-backdrop" id="configBackdrop"></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <div class="modal-title">Configuration</div>
+          <div class="modal-sub">Settings for the assistant</div>
+        </div>
+        <div class="row gap">
+          <button class="btn btn-ghost" id="openLogsFromConfig">Logs</button>
+          <button class="btn btn-ghost" id="closeConfigBtn">Close</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <label class="field-label">PS4 API URL</label>
+        <input id="ps4Url" class="input" type="text" placeholder="http://192.168.1.9:8080/v1" />
+        <label class="field-label" style="margin-top:8px;">Local library path</label>
+        <input id="libraryPath" class="input" type="text" placeholder="~/Documents/AI_Library" />
+        <label class="field-label" style="margin-top:8px;">Search mode</label>
+        <select id="searchMode" class="input select">
+          <option value="auto">Auto (tools)</option>
+          <option value="web">Web (DuckDuckGo)</option>
+          <option value="github">GitHub</option>
+          <option value="wikipedia">Wikipedia</option>
+          <option value="arxiv">arXiv</option>
+          <option value="docs">Docs</option>
+          <option value="arbol">Local library</option>
+          <option value="multi">Multi-source</option>
+        </select>
+        <label class="field-label" style="margin-top:8px;">Reasoning mode</label>
+        <select id="reasoningMode" class="input select">
+          <option value="auto">Auto (model decides)</option>
+          <option value="off">Off</option>
+          <option value="on">On (force)</option>
+        </select>
+        <div class="panel" style="margin-top:12px;">
+          <div class="panel-title">Profiles</div>
+          <label class="field-label">Name</label>
+          <input id="profileName" class="input" type="text" placeholder="Profile name" />
+          <label class="field-label" style="margin-top:8px;">System prompt</label>
+          <textarea id="profilePrompt" class="input" rows="4" style="width:100%; resize:vertical; min-height:70px;"></textarea>
+          <label class="field-label" style="margin-top:8px;">Avatar (emoji or URL)</label>
+          <input id="profileAvatar" class="input" type="text" placeholder="e.g. 🧑‍💻" />
+          <div class="row gap" style="margin-top:8px;">
+            <button class="btn btn-ghost" id="saveProfileBtn">Save profile</button>
+            <button class="btn btn-ghost" id="newProfileBtn">New</button>
+            <button class="btn btn-ghost" id="delProfileBtn">Delete</button>
+          </div>
+          <div class="hint">Sent as a <code>system</code> message (stable prefix for caching). Keep it short and clear.</div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <div class="modal hidden" id="logsModal">
@@ -150,7 +155,6 @@
         </div>
         <div class="row gap">
           <button class="btn btn-ghost" id="refreshLogsBtn">Refresh</button>
-          <button class="btn btn-ghost" id="clearLogsBtn">Clear</button>
           <button class="btn btn-ghost" id="closeLogsBtn">Close</button>
         </div>
       </div>

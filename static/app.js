@@ -202,21 +202,8 @@
     $('libraryPath').value = state.config.library_path || '';
     state.searchMode = state.config.search_mode || 'auto';
     const sm = $('searchMode'); if (sm) sm.value = state.searchMode;
-    renderProfiles();
-  }
-
-  function renderProfiles() {
-    const sel = $('profileSelect');
-    sel.innerHTML = '';
-    const profiles = (state.config && state.config.system_profiles) || [];
-    for (const p of profiles) {
-      const opt = document.createElement('option');
-      opt.value = p.name;
-      opt.textContent = p.name;
-      sel.appendChild(opt);
-    }
-    if (state.config && state.config.system_profile) {
-      sel.value = state.config.system_profile;
+    if (state.config.reasoning_mode) {
+      const rm = $('reasoningMode'); if (rm) rm.value = state.config.reasoning_mode;
     }
     syncProfileEditor();
   }
@@ -229,14 +216,16 @@
     if (!p) return;
     const nameEl = $('profileName');
     const promptEl = $('profilePrompt');
+    const avatarEl = $('profileAvatar');
     if (nameEl) nameEl.value = p.name || '';
     if (promptEl) promptEl.value = p.prompt || '';
+    if (avatarEl) avatarEl.value = p.avatar || '';
   }
 
   async function saveConfig(patch) {
     const data = await api('/api/config', { method: 'POST', body: JSON.stringify(patch) });
     state.config = data.config;
-    renderProfiles();
+    syncProfileEditor();
     return data;
   }
 
@@ -402,22 +391,9 @@
       wrap.innerHTML = `
         <div class="empty-state" id="emptyState">
           <div class="empty-icon">◆</div>
-          <h1>ps4-ai</h1>
-          <p>Local assistant connected to your PS4 with Garlic LLM. Fast, private, and equipped with tools.</p>
-          <div class="quick-cards">
-            <button class="quick-card" data-prompt="/web new Rust 1.80">/web search the web</button>
-            <button class="quick-card" data-prompt="/gh rust axum sse example">/gh search GitHub</button>
-            <button class="quick-card" data-prompt="/wiki Python programming language">/wiki Wikipedia</button>
-            <button class="quick-card" data-prompt="/multi latest RAG techniques for local LLMs">/multi research across multiple sources</button>
-          </div>
+          <h1>Local Assistant</h1>
+          <p>A local assistant connected to your PS4 with Garlic LLM. Fast, private, and equipped with tools.</p>
         </div>`;
-      wrap.querySelectorAll('[data-prompt]').forEach(btn => {
-        btn.addEventListener('click', () => {
-          $('prompt').value = btn.getAttribute('data-prompt') || '';
-          autoGrow();
-          $('prompt').focus();
-        });
-      });
       return;
     }
 
@@ -435,7 +411,7 @@
 
     const meta = document.createElement('div');
     meta.className = 'msg-meta';
-    meta.textContent = m.role === 'user' ? 'You' : (m.role === 'system' ? 'System' : 'ps4-ai');
+    meta.textContent = m.role === 'user' ? 'You' : (m.role === 'system' ? 'System' : 'Assistant');
     el.appendChild(meta);
 
     if (m.role === 'assistant' && m.reasoning) {
@@ -640,11 +616,16 @@
     state.generating = v;
     const btn = $('sendBtn');
     if (v) {
-      btn.textContent = 'Detener';
+      btn.textContent = 'Stop';
       btn.classList.add('stop');
+      // While a request is pending, show a working message instead of the input placeholder.
+      const prompt = $('prompt');
+      if (prompt) prompt.placeholder = 'Waiting in queue...';
     } else {
-      btn.textContent = 'Enviar';
+      btn.textContent = 'Send';
       btn.classList.remove('stop');
+      const prompt = $('prompt');
+      if (prompt) prompt.placeholder = 'Write a message... (Enter to send, Shift+Enter for a new line)';
     }
   }
 
@@ -958,38 +939,40 @@
 
     $('newChatBtn').addEventListener('click', createNewChat);
 
-    $('saveUrlBtn').addEventListener('click', async () => {
-      const ps4_url = $('ps4Url').value.trim();
-      try {
-        await saveConfig({ ps4_url });
-        setStatus('URL saved');
-        refreshHealth();
-      } catch (e) { setStatus('Error saving URL'); }
+    // Sidebar toggle
+    $('toggleSidebar').addEventListener('click', () => {
+      const app = document.getElementById('app');
+      if (app) app.classList.toggle('sidebar-hidden');
     });
 
+    // Config modal open/close
+    const openConfig = () => { $('configModal').classList.remove('hidden'); };
+    const closeConfig = () => { $('configModal').classList.add('hidden'); };
+    $('openConfigBtn').addEventListener('click', openConfig);
+    $('closeConfigBtn').addEventListener('click', closeConfig);
+    $('configBackdrop').addEventListener('click', closeConfig);
+    $('openLogsFromConfig').addEventListener('click', async () => {
+      closeConfig();
+      const logsModal = $('logsModal');
+      logsModal.classList.remove('hidden');
+      await refreshLogs();
+    });
+
+    // Config field bindings
     $('ps4Url').addEventListener('change', async () => {
       try { await saveConfig({ ps4_url: $('ps4Url').value.trim() }); refreshHealth(); } catch {}
     });
-
-    $('saveLibraryBtn').addEventListener('click', async () => {
-      try {
-        await saveConfig({ library_path: $('libraryPath').value.trim() });
-        setStatus('Library path saved');
-      } catch (e) { setStatus('Error saving path'); }
-    });
-
     $('libraryPath').addEventListener('change', async () => {
       try { await saveConfig({ library_path: $('libraryPath').value.trim() }); } catch {}
     });
-
-    $('profileSelect').addEventListener('change', async () => {
-      try {
-        await saveConfig({ system_profile: $('profileSelect').value });
-        syncProfileEditor();
-        setStatus(`Profile: ${$('profileSelect').value}`);
-      } catch (e) { setStatus('Error saving profile'); }
+    $('searchMode').addEventListener('change', async () => {
+      try { await saveConfig({ search_mode: $('searchMode').value }); } catch {}
+    });
+    $('reasoningMode').addEventListener('change', async () => {
+      try { await saveConfig({ reasoning_mode: $('reasoningMode').value }); } catch {}
     });
 
+    // Profile management
     $('saveProfileBtn').addEventListener('click', async () => {
       if (!state.config) return;
       const name = $('profileName').value.trim();
@@ -998,11 +981,13 @@
       const profiles = JSON.parse(JSON.stringify(state.config.system_profiles || []));
       const current = state.config.system_profile;
       const idx = profiles.findIndex(p => p.name === current);
-      if (idx >= 0) profiles[idx] = { name, prompt };
-      else profiles.push({ name, prompt });
+      if (idx >= 0) {
+        profiles[idx] = { name, prompt, avatar: profiles[idx].avatar || $('profileAvatar').value.trim() || null };
+      } else {
+        profiles.push({ name, prompt, avatar: $('profileAvatar').value.trim() || null });
+      }
       try {
         await saveConfig({ system_profiles: profiles, system_profile: name });
-        renderProfiles();
         setStatus('Profile saved');
       } catch (e) { setStatus('Error saving profile'); }
     });
@@ -1013,10 +998,9 @@
       if (!name) return;
       const profiles = JSON.parse(JSON.stringify(state.config.system_profiles || []));
       if (profiles.some(p => p.name === name.trim())) { setStatus('A profile with that name already exists'); return; }
-      profiles.push({ name: name.trim(), prompt: 'You are ps4-ai, a local assistant. Answer with precision and do not invent sources.' });
+      profiles.push({ name: name.trim(), prompt: 'You are a local assistant. Answer with precision and do not invent sources.', avatar: null });
       try {
         await saveConfig({ system_profiles: profiles, system_profile: name.trim() });
-        renderProfiles();
         setStatus('Profile created');
       } catch (e) { setStatus('Error creating profile'); }
     });
@@ -1032,16 +1016,8 @@
       profiles.splice(idx, 1);
       try {
         await saveConfig({ system_profiles: profiles, system_profile: profiles[0].name });
-        renderProfiles();
         setStatus('Profile deleted');
       } catch (e) { setStatus('Error deleting profile'); }
-    });
-
-    $('btnThink').addEventListener('click', () => {
-      state.think = !state.think;
-      $('btnThink').classList.toggle('active', state.think);
-      $('btnThink').setAttribute('aria-pressed', state.think ? 'true' : 'false');
-      setStatus(state.think ? 'Think enabled' : 'Think disabled');
     });
 
     // Logs modal
@@ -1052,40 +1028,6 @@
     $('closeLogsBtn').addEventListener('click', closeLogs);
     $('logsBackdrop').addEventListener('click', closeLogs);
     $('refreshLogsBtn').addEventListener('click', refreshLogs);
-    $('clearLogsBtn').addEventListener('click', async () => { await api('/api/logs', {method:'DELETE'}); await refreshLogs(); });
-
-    $('btnToolWeb').addEventListener('click', () => insertSlash('/web '));
-    $('btnToolGh').addEventListener('click', () => insertSlash('/gh '));
-    $('btnToolWiki').addEventListener('click', () => insertSlash('/wiki '));
-    $('btnToolArxiv').addEventListener('click', () => insertSlash('/arxiv '));
-    $('btnToolDocs').addEventListener('click', () => insertSlash('/docs '));
-    $('btnToolUrl').addEventListener('click', () => insertSlash('/url '));
-    $('btnToolArbol').addEventListener('click', () => insertSlash('/arbol '));
-    $('btnToolMulti').addEventListener('click', () => insertSlash('/multi '));
-    $('btnToolCmd').addEventListener('click', () => insertSlash('/cmd '));
-
-    // Delegate quick cards when empty state re-renders
-    document.addEventListener('click', (e) => {
-      const btn = e.target.closest('.quick-card');
-      if (!btn) return;
-      $('prompt').value = btn.getAttribute('data-prompt') || '';
-      autoGrow();
-      $('prompt').focus();
-    });
-  }
-
-  function insertSlash(prefix) {
-    const p = $('prompt');
-    const v = p.value;
-    if (v.startsWith(prefix)) {
-      p.focus();
-      return;
-    }
-    // replace existing slash command prefix if present
-    const replaced = v.replace(/^\/(web|gh|wiki|arxiv|docs|url|arbol|multi|cmd)\s+/, '');
-    p.value = prefix + (replaced === v ? v : replaced);
-    autoGrow();
-    p.focus();
   }
 
   async function refreshLogs() {
@@ -1093,11 +1035,24 @@
       const data = await api('/api/logs');
       const items = data.items || [];
       if (!items.length) { $('logsPre').textContent = '(no logs)'; return; }
-      const lines = items.slice(-80).map((it, i) => {
-        const ts = it.ts ? new Date(it.ts * 1000).toLocaleTimeString() : '';
-        return `#${i+1} [${ts}] ${it.kind || 'log'}\n${JSON.stringify(it, null, 2)}`;
-      });
-      $('logsPre').textContent = lines.join('\n\n-----------------------------\n\n');
+      // Logs are split by chat: group them per chat_id.
+      const groups = [];
+      const byChat = new Map();
+      for (const it of items) {
+        const cid = it.chat_id || '(unknown)';
+        if (!byChat.has(cid)) { byChat.set(cid, []); groups.push(cid); }
+        byChat.get(cid).push(it);
+      }
+      const parts = [];
+      for (const cid of groups) {
+        parts.push(`--- Chat: ${cid} ---`);
+        const lines = byChat.get(cid).slice(-80).map((it, i) => {
+          const ts = it.ts ? new Date(it.ts * 1000).toLocaleTimeString() : '';
+          return `#${i+1} [${ts}] ${it.kind || 'log'}\n${JSON.stringify(it, null, 2)}`;
+        });
+        parts.push(lines.join('\n'));
+      }
+      $('logsPre').textContent = parts.join('\n\n-----------------------------\n\n');
       $('logsPre').scrollTop = $('logsPre').scrollHeight;
     } catch (e) {
       $('logsPre').textContent = 'Error loading logs: ' + (e.message || e);

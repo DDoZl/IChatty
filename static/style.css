@@ -664,3 +664,8 @@ button { cursor: pointer; }
 .modal-card { border-radius: 16px; }
 .modal-head { border-radius: 16px 16px 0 0; }
 .logs-pre { border-radius: 0 0 16px 16px; }
+
+/* Config modal extras */
+.modal-body { padding: 14px 16px; overflow:auto; }
+.row.gap { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.app.sidebar-hidden .sidebar { display:none; }

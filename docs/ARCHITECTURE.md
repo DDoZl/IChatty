@@ -31,9 +31,9 @@ HTTP handlers and the chat orchestration layer.
 Key responsibilities:
 - **Config/health**: `get_config`, `set_config`, `health` (checks `GET <ps4_url>/models` with a short timeout).
 - **Tool endpoints**: thin wrappers around `tools::*` (`/api/tools/web|url|arbol|github|wikipedia|arxiv|docs|multi`).
-- **Command endpoints**: `/api/tools/cmd/plan` (returns a plan) and `/api/tools/cmd/exec` (runs locally).
+- **Command endpoints**: `/api/tools/cmd/plan` (returns a plan) and `/api/tools/cmd/exec` (runs locally; cwd is the current conversation's workspace folder if it exists, created via `/create`).
 - **History**: list/get/save/delete conversations and `new_chat`.
-- **Logs**: `GET/DELETE /api/logs` (in-memory).
+- **Logs**: `GET /api/logs` (in-memory). Entries carry a `chat_id` and are split by chat in the UI; they are removed when their chat is deleted.
 - **Investigation (SSE)**: `/api/investigate` streams progress (`status`, `results`, `source`, `source_error`, `done`, `error`).
 - **Chat (SSE)**: `/api/chat` is the main entry point (see flow below).
 
@@ -42,7 +42,7 @@ Important helpers in `api.rs`:
 - `tool_definitions()` - OpenAI tool schemas exposed to the model (`web_search`, `github_search`, `wikipedia_search`, `arxiv_search`, `docs_search`, `read_url`, `search_arbol`, `multi_search`, `propose_cmd`).
 - `request_ps4_once(...)` - non-streaming probe used to detect tool calls or lack of tool support.
 - `execute_tool_call(...)` - dispatches model tool calls to `tools.rs`.
-- `maybe_run_slash_tool(...)` - detects `/web /gh /url /arbol /wiki /arxiv /docs /multi` prefixes and runs the tool server-side before calling the PS4.
+- `maybe_run_slash_tool(...)` - detects `/web /gh /url /arbol /wiki /arxiv /docs /multi /create` prefixes and runs the tool server-side before calling the PS4.
 
 ### `src/tools.rs`
 All research/command primitives and the evidence model.
@@ -70,7 +70,7 @@ Persistence and data model.
 - Limits: `MAX_CONTEXT_CHARS` (12,000 chars) used when building prompts/tool context.
 
 ### `static/`
-- `index.html` - layout (sidebar config/history, top bar, chat, composer).
+- `index.html` - layout (sidebar history, top bar with health/Config/Logs buttons, chat, composer, Configuration modal, logs modal). Quick-access chips and quick prompt cards were removed; slash commands are available via a datalist in the composer.
 - `app.js` - UI state, calls `/api/*`, renders streaming SSE, investigation cards, logs modal, and cmd confirmation flow.
 - `style.css` - styling.
 
@@ -78,7 +78,7 @@ Persistence and data model.
 
 1. **Client sends** `{ messages, think, auto_tools, conversation_id?, search_mode? }`.
 2. **Server snapshots config** (PS4 URL, active system prompt, search mode) and logs a request summary.
-3. **Slash-command augmentation (server-side)**: if the latest user message starts with `/web|/gh|/url|/arbol|/wiki|/arxiv|/docs|/multi`, the server runs the tool and appends a `[TOOL CONTEXT]` block to that message (trimmed to `MAX_CONTEXT_CHARS`) and instructs the model to cite `[S#]`.
+3. **Slash-command augmentation (server-side)**: if the latest user message starts with `/web|/gh|/url|/arbol|/wiki|/arxiv|/docs|/multi|/create`, the server runs the tool and appends a `[TOOL CONTEXT]` block to that message (trimmed to `MAX_CONTEXT_CHARS`) and instructs the model to cite `[S#]`. `/create` creates a workspace folder for the current conversation.
    - Special case: `/cmd <...>` returns an SSE response containing a `tool` event (plan) + a short assistant message; it does **not** execute the command.
 4. **Prompt assembly**: builds OpenAI-style `messages` = system prompt + last ~16 messages (trimmed). Content is char-trimmed for safety.
 5. **PS4 lock**: acquires `ps4_lock` so only one PS4 request/stream runs at a time. The lock is held until the SSE stream ends.
