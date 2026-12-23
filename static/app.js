@@ -1028,7 +1028,7 @@
       const current = state.config.system_profile;
       const idx = profiles.findIndex(p => p.name === current);
       if (idx < 0) return;
-      if (!confirm(`Eliminar perfil "${current}"?`)) return;
+      if (!confirm(`Delete profile "${current}"?`)) return;
       profiles.splice(idx, 1);
       try {
         await saveConfig({ system_profiles: profiles, system_profile: profiles[0].name });
