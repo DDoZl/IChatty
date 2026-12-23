@@ -1,0 +1,142 @@
+# IChatty (ps4-ai)
+
+IChatty is a small, local chat UI for a PlayStation 4-hosted OpenAI-compatible LLM (project nickname: **Garlic LLM**).  
+It was 100% vibecoded with heavy supervision, and this repo now includes docs so friends can collaborate safely.
+
+The app is a native Rust binary (Axum) that serves an embedded web UI, proxies chat requests to the PS4, and adds tool-augmented research (web/GitHub/Wikipedia/arXiv/docs/local files) with evidence citations.
+
+## Features
+
+- **Chat UI** served locally (embedded static assets, no Node build step).
+- **PS4 LLM proxy** via OpenAI-compatible `POST /v1/chat/completions`.
+- **SSE streaming** of model output to the browser.
+- **Tool-augmented research** with evidence sources labeled `[S1]`, `[S2]`, etc.
+  - Built-in tools: `/web`, `/gh`, `/wiki`, `/arxiv`, `/docs`, `/url`, `/arbol`, `/multi`, `/cmd` (plan only).
+- **Automatic tool-calling loop** (server-side) when the model supports OpenAI-style tool calls; falls back to direct streaming when it doesn't.
+- **Forced search modes** from the UI (auto/web/github/wikipedia/arxiv/docs/arbol/multi).
+- **Local library search** (`/arbol`) over `.md` and `.txt` files in a configured folder.
+- **Command planning/execution with confirmation** (`/cmd` plans; execution happens only after an explicit UI action).
+- **Conversation history** stored locally (create/list/load/delete).
+- **System prompt profiles** (editable in the UI, persisted locally).
+- **Basic observability**: health check, session token stats (from PS4 usage), and an in-memory API log.
+
+## Architecture (high level)
+
+```text
++---------------------------+        HTTP/SSE         +----------------------+
+|  Browser UI (static/)     | <---------------------> |  Rust server (Axum)  |
+|  index.html/app.js/css    |  /api/*  +  / (assets)  |  src/main.rs/api.rs  |
++-------------+-------------+                         +----+-----------+-----+
+              |                                            |           |
+              | user message / tool click                  |           |
+              v                                            v           v
+     +-------------------+                      +----------------+  +------------------+
+     | /api/chat (SSE)   |                      |  tools.rs      |  |  storage.rs      |
+     | /api/investigate  |--- calls ----------> |  web/github/   |  |  config + history|
+     | /api/tools/*      |                      |  wiki/arxiv/   |  |  ~/.local/share/ |
+     +---------+---------+                      |  docs/arbol/cmd|  |  ps4-ai/         |
+               |                                +----------------+  +------------------+
+               | OpenAI-compatible JSON/SSE
+               v
+    +-------------------------------+
+    |  PS4 Garlic LLM (OpenAI API)  |
+    |  e.g. http://PS4:8080/v1      |
+    +-------------------------------+
+```
+
+## Quick start
+
+### Prerequisites
+
+- Rust toolchain (stable) with `cargo`.
+- A reachable PS4 running the OpenAI-compatible Garlic LLM server.
+- Linux desktop is the primary target (the app tries to open a Chrome/Chromium app window; falls back to `xdg-open`).
+
+### Run (dev)
+
+```bash
+cargo run
+```
+
+The server binds to `127.0.0.1:3847` by default. If that port is taken, it picks a random free port and prints the URL.
+
+Optional port override:
+
+```bash
+PS4_AI_PORT=3847 cargo run
+```
+
+### Build (release)
+
+```bash
+cargo build --release
+./target/release/ps4-ai
+```
+
+## Configuration
+
+You can configure the app from the UI (top bar / sidebar) or by editing the stored config file.
+
+- **PS4 API URL**: OpenAI-compatible base URL, default `http://192.168.1.9:8080/v1`.
+- **Library path** (for `/arbol`): default `~/Documents/AI_Library`.
+- **System profile**: selectable/editable prompt profiles.
+- **Search mode**: `auto`, `web`, `github`, `wikipedia`, `arxiv`, `docs`, `arbol`, `multi`.
+- **Multi-source list**: used by `/multi` and multi search (default: web, wikipedia, github, docs).
+
+Configuration and history are persisted to:
+
+```text
+~/.local/share/ps4-ai/storage.json
+```
+
+(Resolved via `dirs::data_local_dir()`; on Linux this is typically `~/.local/share`.)
+
+## How to use
+
+- Type a normal message to chat with the PS4 model.
+- Use slash commands to force a tool:
+  - `/web <query>` - DuckDuckGo search + reads top sources.
+  - `/gh <query>` - GitHub repo search + README excerpts.
+  - `/wiki <query>` - Wikipedia (ES then EN) extracts.
+  - `/arxiv <query>` - arXiv paper search + abstracts.
+  - `/docs <query>` - doc-focused web search (docs.rs, MDN, Python docs, etc.).
+  - `/url <https://...>` - fetch and clean a single page.
+  - `/arbol <query>` - search local `.md/.txt` library.
+  - `/multi <query>` - combine multiple sources.
+  - `/cmd <command>` - **plan** a local shell command (does not execute). The UI shows a confirmation step; only then is `/api/tools/cmd/exec` called.
+
+The assistant is instructed to answer using tool evidence and cite sources as `[S1]`, `[S2]`, etc.
+
+## Data & logs
+
+- **Persistent**: `~/.local/share/ps4-ai/storage.json` (config + conversations).
+- **In-memory only**: `/api/logs` keeps a ring buffer (max 200 entries) of recent request/response metadata for debugging. It is cleared on restart and can be cleared from the UI.
+
+## Safety notes
+
+- `/cmd` executes commands locally via `bash -lc` with a **30s timeout** and bounded output. Treat it as dangerous:
+  - The server plans commands separately (`/api/tools/cmd/plan`) and executes only on `/api/tools/cmd/exec`.
+  - The UI is meant to require explicit confirmation before execution. Do not bypass this.
+  - Never run untrusted commands. Review every command before confirming.
+- The PS4 URL and tool fetchers make network requests. Only point the app at a PS4/server you trust.
+- There is no authentication; the server listens on localhost only. Do not expose it to untrusted networks.
+
+## Development
+
+See:
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) - module and request-flow details.
+- [`docs/TOOLS.md`](docs/TOOLS.md) - tool contracts and how to add a new tool.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) - setup, conventions, and a manual smoke-test checklist.
+
+Useful commands:
+
+```bash
+cargo fmt
+cargo clippy
+cargo test
+cargo run
+```
+
+## Contributing
+
+Small, focused PRs are welcome. Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and avoid committing secrets, personal paths, or local `storage.json` data.

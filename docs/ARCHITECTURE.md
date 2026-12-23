@@ -1,0 +1,174 @@
+# Architecture
+
+This document describes how IChatty (binary name: `ps4-ai`) is structured and how requests flow through the system.
+
+## Overview
+
+- **Frontend**: static HTML/CSS/JS served by the Rust backend (`static/`). No build step.
+- **Backend**: Axum server (`src/`) that:
+  - serves the UI,
+  - stores config/history locally,
+  - proxies chat to a PS4-hosted OpenAI-compatible LLM,
+  - runs research tools and produces evidence-tagged context (`[S#]`).
+- **Model backend**: a PS4 Garlic LLM endpoint compatible with `POST /v1/chat/completions` (SSE streaming).
+
+## Modules
+
+### `src/main.rs`
+- Wires dependencies and application state.
+- Embeds `static/` via `rust-embed` and serves it with a fallback static handler.
+- Defines routes (`/api/config`, `/api/chat`, `/api/investigate`, tool endpoints, history, logs).
+- Holds shared `AppState`:
+  - `client: reqwest::Client` (HTTP client, rustls, browser-like UA).
+  - `ps4_lock: Arc<Mutex<()>>` (serializes access to the PS4; strict queue).
+  - `storage: Arc<Mutex<Storage>>` (config + conversations).
+  - `logs: Arc<Mutex<Vec<Value>>>` (in-memory ring buffer, max 200).
+- On startup: loads storage, binds `127.0.0.1:${PS4_AI_PORT:-3847}` (or a random port if busy), prints the URL, and tries to open an app window (Chrome/Chromium/Brave) before falling back to `xdg-open`.
+
+### `src/api.rs`
+HTTP handlers and the chat orchestration layer.
+
+Key responsibilities:
+- **Config/health**: `get_config`, `set_config`, `health` (checks `GET <ps4_url>/models` with a short timeout).
+- **Tool endpoints**: thin wrappers around `tools::*` (`/api/tools/web|url|arbol|github|wikipedia|arxiv|docs|multi`).
+- **Command endpoints**: `/api/tools/cmd/plan` (returns a plan) and `/api/tools/cmd/exec` (runs locally).
+- **History**: list/get/save/delete conversations and `new_chat`.
+- **Logs**: `GET/DELETE /api/logs` (in-memory).
+- **Investigation (SSE)**: `/api/investigate` streams progress (`status`, `results`, `source`, `source_error`, `done`, `error`).
+- **Chat (SSE)**: `/api/chat` is the main entry point (see flow below).
+
+Important helpers in `api.rs`:
+- `build_chat_body(...)` - builds the OpenAI-style request (`messages`, `stream`, `temperature`, `chat_template_kwargs.enable_thinking`, and optionally `tools`).
+- `tool_definitions()` - OpenAI tool schemas exposed to the model (`web_search`, `github_search`, `wikipedia_search`, `arxiv_search`, `docs_search`, `read_url`, `search_arbol`, `multi_search`, `propose_cmd`).
+- `request_ps4_once(...)` - non-streaming probe used to detect tool calls or lack of tool support.
+- `execute_tool_call(...)` - dispatches model tool calls to `tools.rs`.
+- `maybe_run_slash_tool(...)` - detects `/web /gh /url /arbol /wiki /arxiv /docs /multi` prefixes and runs the tool server-side before calling the PS4.
+
+### `src/tools.rs`
+All research/command primitives and the evidence model.
+
+- **Evidence model**: `EvidenceSource { id, title, url, domain, snippet, extract, kind }`.
+- **Tool response**: `ToolResponse { ok, tool, query, context, items, sources, error }`.
+- **Context builder**: `build_context()` formats a header + evidence rules + `[S#]` source blocks, trimmed to a max size.
+- **Web search**: DuckDuckGo HTML endpoint, URL normalization/dedup, fetch + clean top pages, relevant-extract selection.
+- **Readers**: `tool_url`/`fetch_and_clean` (HTML stripping, `html2text`, plain-text fallback).
+- **GitHub**: GitHub API search (with a DDG fallback) + README fetch.
+- **Wikipedia**: MediaWiki API (ES then EN) + extract fetch.
+- **arXiv**: Atom API query + small XML parsing.
+- **Docs**: web search constrained to common doc domains.
+- **Multi**: runs several tools and merges sources (caps total sources).
+- **Local library**: walks a directory for `.md/.txt`, scores by filename/path/content token matches, returns snippets.
+- **Cmd**: `plan_cmd` (no execution) and `exec_cmd` (`bash -lc`, 30s timeout, bounded stdout/stderr, captures exit code).
+
+### `src/storage.rs`
+Persistence and data model.
+
+- `AppConfig`: `ps4_url`, `library_path`, system profiles, `search_mode`, `multi_sources`.
+- `Conversation` / `ChatMessage` (messages may include `reasoning` and `tool_context`).
+- `Storage`: loads/saves `storage.json` under the local data dir; ensures an active conversation exists.
+- Helpers: `expand_tilde`, `trim_to_chars` (context limiting), `now_ts`.
+- Limits: `MAX_CONTEXT_CHARS` (12,000 chars) used when building prompts/tool context.
+
+### `static/`
+- `index.html` - layout (sidebar config/history, top bar, chat, composer).
+- `app.js` - UI state, calls `/api/*`, renders streaming SSE, investigation cards, logs modal, and cmd confirmation flow.
+- `style.css` - styling.
+
+## Request flow: chat (`POST /api/chat`, SSE)
+
+1. **Client sends** `{ messages, think, auto_tools, conversation_id?, search_mode? }`.
+2. **Server snapshots config** (PS4 URL, active system prompt, search mode) and logs a request summary.
+3. **Slash-command augmentation (server-side)**: if the latest user message starts with `/web|/gh|/url|/arbol|/wiki|/arxiv|/docs|/multi`, the server runs the tool and appends a `[TOOL CONTEXT]` block to that message (trimmed to `MAX_CONTEXT_CHARS`) and instructs the model to cite `[S#]`.
+   - Special case: `/cmd <...>` returns an SSE response containing a `tool` event (plan) + a short assistant message; it does **not** execute the command.
+4. **Prompt assembly**: builds OpenAI-style `messages` = system prompt + last ~16 messages (trimmed). Content is char-trimmed for safety.
+5. **PS4 lock**: acquires `ps4_lock` so only one PS4 request/stream runs at a time. The lock is held until the SSE stream ends.
+6. **Tool-calling loop (optional, non-stream probe)** when `auto_tools` is true:
+   - Sends a non-streaming request with `tools` and `tool_choice=auto`.
+   - Tool names offered to the model are filtered by the configured `search_mode` (see `api.rs::allowed_tool_names`).
+   - If the model returns `tool_calls`: executes each tool, emits `tool`/`meta` SSE events, appends tool results as `role:"tool"` messages, and loops (max 2 rounds).
+   - If the model returns a normal final answer: emits it as `reasoning`/`delta`/`done` and ends.
+   - If the PS4 rejects tools / doesn't support them: falls back to direct streaming.
+7. **Final streaming**: `POST <ps4_url>/chat/completions` with `stream: true`; forwards PS4 SSE deltas as `reasoning`/`delta`/`usage`/`done` events. Handles `[DONE]`.
+
+The client also supports a **forced search mode**: when `search_mode` is not `auto` and the user didn't type a slash command, the UI may call `/api/investigate` first, then send the enriched prompt to `/api/chat`.
+
+## Evidence model
+
+- Each research tool returns `sources: EvidenceSource[]` with stable IDs (`S1..Sn`) for that tool response.
+- `build_context()` renders a human/model-readable block containing:
+  - a header,
+  - evidence rules (use only `[S#]`, don't invent, cite, say "Not found in reviewed sources" when missing),
+  - per-source URL/domain/snippet/extract.
+- The chat prompt instructs the model to cite `[S#]`. Multi-source merges re-number sources (`S1..Sn`) in the combined result.
+
+## SSE events
+
+### `/api/chat` events (server -> client)
+- `status` - phase/message (queued, thinking, generating).
+- `meta` - notes/warnings and sometimes attached sources.
+- `tool` - tool-call progress (name/status/query/url) or a cmd plan payload.
+- `delta` - assistant content chunk.
+- `reasoning` - reasoning/thinking chunk (when provided by the model).
+- `tool_calls_delta` - raw streamed tool-call deltas (best-effort passthrough).
+- `usage` - token usage payload.
+- `done` - completion (may include finish reason/usage).
+- `error` - error message.
+
+### `/api/investigate` events
+- `status` - phase (`search`/`reading`) + human message (+ url/id).
+- `results` - result list for a source/kind.
+- `source` - one evidence source.
+- `source_error` - per-source fetch/read error.
+- `done` - final `ToolResponse` payload.
+- `error` - fatal investigation error.
+
+## Storage schema (high level)
+
+`storage.json` (pretty-printed) contains:
+
+```json
+{
+  "config": {
+    "ps4_url": "http://192.168.1.9:8080/v1",
+    "library_path": "~/Documents/AI_Library",
+    "system_profile": "Precise Coding",
+    "system_profiles": [{ "name": "...", "prompt": "..." }],
+    "search_mode": "auto",
+    "multi_sources": ["web", "wikipedia", "github", "docs"]
+  },
+  "conversations": [
+    {
+      "id": "uuid",
+      "title": "...",
+      "created_at": 0,
+      "updated_at": 0,
+      "messages": [
+        { "role": "user|assistant|system|tool", "content": "...", "reasoning": "...", "tool_context": "..." }
+      ]
+    }
+  ],
+  "active_conversation_id": "uuid"
+}
+```
+
+Notes:
+- The server saves the full `Storage` on config/history changes. (The UI also maintains session stats locally.)
+- `MAX_CONTEXT_CHARS` limits how much tool/user content is injected into prompts.
+- Logs are not persisted. 
+
+## Design choices / constraints
+
+- **Single PS4 lock**: avoids overloading a single PS4 model instance.
+- **Local-first**: binds to localhost, stores data locally, no external DB.
+- **Evidence-first**: tools return extracts/snippets and the model is prompted to cite `[S#]`.
+- **Safe-ish cmd**: plan/confirm/execute split, timeout, bounded output (still inherently risky).
+- **No secrets in repo**: config lives in the user's local data dir. 
+
+## Known limitations
+
+- No authentication or multi-user support.
+- DuckDuckGo HTML scraping and some extractors can break or be rate-limited.
+- Local library search is simple token matching over `.md/.txt` (not a vector index).
+- The tool-calling probe assumes OpenAI-compatible tool-call semantics; unsupported servers fall back to streaming. 
+
+This is an honest, vibecoded project: expect rough edges and prefer small, well-tested changes.
