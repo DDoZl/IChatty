@@ -16,6 +16,14 @@
     searchMode: 'auto',
     lastModel: '-',
     editingProfileName: undefined,
+    showReasoning: true,
+    showActivity: true,
+    slashItems: [],
+    slashIndex: 0,
+    workspaceAvailable: false,
+    workspaceOpen: false,
+    workspaceFiles: [],
+    selectedWorkspaceFile: null,
   };
 
   // ---------- Utilities ----------
@@ -40,6 +48,82 @@
   }
 
   function setStatus(text, kind='') { const el=$('statusLine'); el.textContent = text; el.className = 'muted small' + (kind ? ' status-' + kind : ''); }
+
+  const SLASH_COMMANDS = [
+    { command: '/web', label: 'Search the web', description: 'Current and general information' },
+    { command: '/gh', label: 'Search GitHub', description: 'Repositories and implementation examples' },
+    { command: '/wiki', label: 'Search Wikipedia', description: 'Background and overview' },
+    { command: '/arxiv', label: 'Search arXiv', description: 'Scientific papers and research' },
+    { command: '/docs', label: 'Search documentation', description: 'Frameworks, APIs, and languages' },
+    { command: '/url', label: 'Read a page', description: 'Extract evidence from a URL' },
+    { command: '/arbol', label: 'Search local library', description: 'Find local .md and .txt notes' },
+    { command: '/multi', label: 'Multi-source research', description: 'Compare evidence across sources' },
+    { command: '/create', label: 'Create project workspace', description: 'Prepare a private folder for this chat' },
+    { command: '/cmd', label: 'Plan a command', description: 'Command execution always asks for confirmation' },
+  ];
+
+  function updateVisibilityButtons() {
+    for (const [id, active] of [['toggleThinking', state.showReasoning], ['toggleActivity', state.showActivity]]) {
+      const button = $(id);
+      if (!button) continue;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    }
+  }
+
+  function updateSlashMenu() {
+    const menu = $('slashMenu');
+    const input = $('prompt');
+    const value = input.value;
+    const match = value.match(/^(\/[^\s]*)$/);
+    if (!match) {
+      state.slashItems = [];
+      menu.classList.add('hidden');
+      input.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    const prefix = match[1].toLowerCase();
+    const items = SLASH_COMMANDS.filter(item => item.command.startsWith(prefix));
+    if (!items.length) {
+      state.slashItems = [];
+      menu.classList.add('hidden');
+      input.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    state.slashItems = items;
+    state.slashIndex = Math.min(state.slashIndex, items.length - 1);
+    menu.innerHTML = items.map((item, index) => `
+      <button type="button" class="slash-option${index === state.slashIndex ? ' selected' : ''}" role="option" aria-selected="${index === state.slashIndex}" data-slash-index="${index}">
+        <span class="slash-command">${esc(item.command)}</span>
+        <span class="slash-option-copy"><strong>${esc(item.label)}</strong><small>${esc(item.description)}</small></span>
+      </button>`).join('');
+    menu.classList.remove('hidden');
+    input.setAttribute('aria-expanded', 'true');
+    menu.querySelectorAll('[data-slash-index]').forEach(button => {
+      button.addEventListener('mousedown', event => event.preventDefault());
+      button.addEventListener('click', () => selectSlashCommand(Number(button.dataset.slashIndex)));
+    });
+  }
+
+  function selectSlashCommand(index) {
+    const item = state.slashItems[index];
+    if (!item) return;
+    const input = $('prompt');
+    const value = input.value;
+    input.value = `${item.command} `;
+    input.focus();
+    autoGrow();
+    state.slashItems = [];
+    $('slashMenu').classList.add('hidden');
+    input.setAttribute('aria-expanded', 'false');
+  }
+
+  function toggleUiPreference(key) {
+    state[key] = !state[key];
+    try { localStorage.setItem(`ichatty.${key}`, String(state[key])); } catch {}
+    updateVisibilityButtons();
+    renderMessages();
+  }
 
   // Friendly English names for backend tool identifiers
   const TOOL_LABELS = {
@@ -354,6 +438,144 @@
     return data;
   }
 
+  function updateWorkspaceButton() {
+    const button = $('toggleWorkspace');
+    if (!button) return;
+    button.classList.toggle('hidden', !state.workspaceAvailable);
+    button.setAttribute('aria-expanded', String(state.workspaceOpen));
+  }
+
+  function setWorkspacePanel(open, refresh = true) {
+    if (open && !state.workspaceAvailable) return;
+    state.workspaceOpen = open;
+    $('app').classList.toggle('workspace-open', open);
+    updateWorkspaceButton();
+    if (open && refresh) refreshWorkspace();
+  }
+
+  function renderWorkspaceFiles() {
+    const tree = $('workspaceTree');
+    tree.replaceChildren();
+    if (!state.workspaceAvailable) {
+      const empty = document.createElement('div');
+      empty.className = 'workspace-empty';
+      empty.textContent = 'Create a workspace with /create to see its files.';
+      tree.appendChild(empty);
+      return;
+    }
+    if (!state.workspaceFiles.length) {
+      const empty = document.createElement('div');
+      empty.className = 'workspace-empty';
+      empty.textContent = 'No files yet. Ask the assistant to create something in this workspace.';
+      tree.appendChild(empty);
+      return;
+    }
+
+    for (const path of state.workspaceFiles) {
+      const directory = path.endsWith('/');
+      const row = document.createElement(directory ? 'div' : 'button');
+      if (!directory) row.type = 'button';
+      row.className = 'workspace-file-row' + (directory ? ' directory' : '') +
+        (path === state.selectedWorkspaceFile ? ' selected' : '');
+      const segments = path.split('/').filter(Boolean);
+      const depth = Math.max(0, segments.length - 1);
+      row.style.setProperty('--depth', String(depth));
+      row.title = path;
+      if (!directory) row.setAttribute('role', 'listitem');
+
+      const icon = document.createElement('span');
+      icon.className = 'workspace-file-icon';
+      icon.textContent = directory ? '▸' : '·';
+      const name = document.createElement('span');
+      name.className = 'workspace-file-name';
+      name.textContent = segments[segments.length - 1] || path;
+      row.append(icon, name);
+      if (!directory) row.addEventListener('click', () => loadWorkspaceFile(path));
+      tree.appendChild(row);
+    }
+  }
+
+  function showWorkspacePreviewMessage(message) {
+    const preview = $('workspacePreview');
+    preview.replaceChildren();
+    const empty = document.createElement('div');
+    empty.className = 'workspace-empty';
+    empty.textContent = message;
+    preview.appendChild(empty);
+  }
+
+  async function loadWorkspaceFile(path) {
+    const conversationId = state.activeId;
+    if (!conversationId) return;
+    state.selectedWorkspaceFile = path;
+    renderWorkspaceFiles();
+    const preview = $('workspacePreview');
+    preview.replaceChildren();
+    const heading = document.createElement('div');
+    heading.className = 'workspace-preview-head';
+    heading.textContent = `${path} · Read-only preview`;
+    const loading = document.createElement('div');
+    loading.className = 'workspace-empty';
+    loading.textContent = 'Loading file…';
+    preview.append(heading, loading);
+    try {
+      const data = await api('/api/workspace/read', {
+        method: 'POST',
+        body: JSON.stringify({ conversation_id: conversationId, path }),
+      });
+      if (state.activeId !== conversationId || state.selectedWorkspaceFile !== path) return;
+      const content = String(data.content || '');
+      const pre = document.createElement('pre');
+      pre.textContent = content.length > 120000
+        ? `${content.slice(0, 120000)}\n\n[Preview truncated]`
+        : content;
+      preview.replaceChildren(heading, pre);
+    } catch (error) {
+      if (state.activeId !== conversationId || state.selectedWorkspaceFile !== path) return;
+      const message = document.createElement('div');
+      message.className = 'workspace-empty';
+      message.textContent = `Could not preview file: ${error.message || error}`;
+      preview.replaceChildren(heading, message);
+    }
+  }
+
+  async function refreshWorkspace() {
+    const conversationId = state.activeId;
+    if (!conversationId) return;
+    try {
+      const data = await api('/api/workspace/list', {
+        method: 'POST',
+        body: JSON.stringify({ conversation_id: conversationId }),
+      });
+      if (state.activeId !== conversationId) return;
+      state.workspaceAvailable = true;
+      state.workspaceFiles = data.files || [];
+      $('workspaceFileCount').textContent = `${state.workspaceFiles.length} entries`;
+      updateWorkspaceButton();
+      renderWorkspaceFiles();
+      if (state.selectedWorkspaceFile && state.workspaceFiles.includes(state.selectedWorkspaceFile)) {
+        await loadWorkspaceFile(state.selectedWorkspaceFile);
+      } else {
+        state.selectedWorkspaceFile = null;
+        showWorkspacePreviewMessage('Select a file to preview it here.');
+      }
+    } catch (error) {
+      if (state.activeId !== conversationId) return;
+      if (error.message === 'Workspace not found') {
+        state.workspaceAvailable = false;
+        state.workspaceFiles = [];
+        state.selectedWorkspaceFile = null;
+        $('workspaceFileCount').textContent = 'No workspace';
+        setWorkspacePanel(false, false);
+        updateWorkspaceButton();
+        renderWorkspaceFiles();
+        showWorkspacePreviewMessage('Create a workspace with /create to preview files here.');
+        return;
+      }
+      showWorkspacePreviewMessage(`Could not load workspace files: ${error.message || error}`);
+    }
+  }
+
   async function refreshHealth() {
     try {
       const h = await api('/api/health');
@@ -443,6 +665,7 @@
     }
     // Never carry token counters across chats.
     resetSessionTokensForChat(id);
+    state.selectedWorkspaceFile = null;
     const data = await api(`/api/history/${encodeURIComponent(id)}`);
     const conv = data.conversation;
     state.activeId = conv.id;
@@ -457,6 +680,8 @@
     }));
     renderHistory();
     renderMessages();
+    showWorkspacePreviewMessage('Select a file to preview it here.');
+    await refreshWorkspace();
     setStatus('Ready');
   }
 
@@ -521,6 +746,8 @@
     state.activeId = conv.id;
     renderHistory();
     renderMessages();
+    state.selectedWorkspaceFile = null;
+    await refreshWorkspace();
     $('prompt').focus();
   }
   // ---------- Rendering ----------
@@ -572,7 +799,7 @@
     }
     el.appendChild(meta);
 
-    if (m.role === 'assistant' && m.reasoning) {
+    if (m.role === 'assistant' && m.reasoning && state.showReasoning) {
       const details = document.createElement('details');
       details.className = 'reasoning';
       if (m.reasoningOpen) details.open = true;
@@ -588,7 +815,7 @@
     }
 
     const bubble = document.createElement('div');
-    bubble.className = 'bubble';
+    bubble.className = 'bubble' + (m.streaming ? ' is-streaming' : '');
     if (m.role === 'user') {
       bubble.textContent = m.content || '';
     } else {
@@ -600,64 +827,77 @@
       el.appendChild(renderCmdPlanCard(m.cmdPlan, idx));
     }
 
-    if (m.investigation) {
+    if (m.investigation && state.showActivity) {
       el.appendChild(renderInvestigationCard(m.investigation));
     }
 
-    if (m.toolInfo && m.toolInfo.sources && m.toolInfo.sources.length) {
-      const srcCard = document.createElement('div');
-      srcCard.className = 'tool-card';
-      const sources = m.toolInfo.sources || [];
-      srcCard.innerHTML = `<div class="tool-title">Verified sources (${sources.length})</div>` +
-        sources.map(s => {
-          const safeUrl = esc(s.url || '');
-          const link = s.url && s.url.startsWith('http')
-            ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${safeUrl}</a>`
-            : `<span class="muted">${safeUrl}</span>`;
-          return `<div class="source-item"><div class="source-id">[${esc(s.id||'S')}]</div><div class="source-body"><div class="source-title">${esc(s.title||'Source')}</div><div class="source-url">${link}</div><div class="source-snippet">${esc((s.snippet||'').slice(0,180))}</div></div></div>`;
-        }).join('');
-      el.appendChild(srcCard);
-    } else if (m.toolInfo) {
-      const card = document.createElement('div');
-      card.className = 'tool-card';
-      card.innerHTML = `<div class="tool-title">Tool: ${esc(m.toolInfo.tool || 'tool')}</div>` +
-        `<div class="tool-meta">${esc(m.toolInfo.query || '')}</div>` +
-        (m.toolInfo.error ? `<div class="tool-meta" style="color:#f28b82">${esc(m.toolInfo.error)}</div>` : '') +
-        (m.toolInfo.items && m.toolInfo.items.length ? `<div class="tool-meta">${m.toolInfo.items.length} result(s)</div>` : '');
-      el.appendChild(card);
-    }
+    if (state.showActivity && m.toolInfo) el.appendChild(renderToolInfoCard(m.toolInfo));
 
     return el;
   }
 
   function renderCmdPlanCard(plan, idx) {
     const card = document.createElement('div');
-    card.className = 'tool-card';
+    card.className = 'tool-card cmd-plan-card';
+    const stateLabel = plan.cancelled ? 'Command cancelled' : plan.executed ? 'Command execution started' : 'Proposed command';
     card.innerHTML = `
-      <div class="tool-title">Proposed command</div>
+      <div class="tool-title">${stateLabel}</div>
       <div class="tool-meta">${esc(plan.note || 'Review the command before executing.')}</div>
       <pre><code>${esc(plan.command || '')}</code></pre>
-      <div class="tool-actions">
+      ${plan.cancelled || plan.executed ? '' : `<div class="tool-actions">
         <button class="btn btn-small" data-action="exec-cmd" data-idx="${idx}">Execute</button>
         <button class="btn btn-small btn-danger" data-action="cancel-cmd" data-idx="${idx}">Cancel</button>
-      </div>
+      </div>`}
     `;
-    card.querySelector('[data-action="exec-cmd"]').onclick = () => executePlannedCommand(idx);
-    card.querySelector('[data-action="cancel-cmd"]').onclick = () => cancelPlannedCommand(idx);
+    const executeButton = card.querySelector('[data-action="exec-cmd"]');
+    const cancelButton = card.querySelector('[data-action="cancel-cmd"]');
+    if (executeButton) executeButton.onclick = () => executePlannedCommand(idx);
+    if (cancelButton) cancelButton.onclick = () => cancelPlannedCommand(idx);
+    return card;
+  }
+
+  function renderToolInfoCard(toolInfo) {
+    const card = document.createElement('div');
+    card.className = 'tool-card tool-info-card';
+    const sources = toolInfo.sources || [];
+    if (sources.length) {
+      card.innerHTML = `<div class="tool-title">Verified sources (${sources.length})</div>` +
+        sources.map(source => {
+          const safeUrl = esc(source.url || '');
+          const link = source.url && source.url.startsWith('http')
+            ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${safeUrl}</a>`
+            : `<span class="muted">${safeUrl}</span>`;
+          return `<div class="source-item"><div class="source-id">[${esc(source.id || 'S')}]</div><div class="source-body"><div class="source-title">${esc(source.title || 'Source')}</div><div class="source-url">${link}</div><div class="source-snippet">${esc((source.snippet || '').slice(0, 180))}</div></div></div>`;
+        }).join('');
+    } else {
+      card.innerHTML = `<div class="tool-title">Tool: ${esc(toolInfo.tool || 'tool')}</div>` +
+        `<div class="tool-meta">${esc(toolInfo.query || '')}</div>` +
+        (toolInfo.error ? `<div class="tool-meta" style="color:#f28b82">${esc(toolInfo.error)}</div>` : '') +
+        (toolInfo.items && toolInfo.items.length ? `<div class="tool-meta">${toolInfo.items.length} result(s)</div>` : '');
+    }
     return card;
   }
 
   function renderInvestigationCard(inv) {
-    const card = document.createElement('div');
+    const card = document.createElement('details');
     card.className = 'tool-card investigation-card';
-    const kindLabel = inv.kind === 'github' ? 'GitHub' : inv.kind === 'web' ? 'Web' : inv.kind === 'url' ? 'URL' : 'Tree';
+    card.open = inv.open === undefined ? !inv.done : !!inv.open;
+    card.addEventListener('toggle', () => { inv.open = card.open; });
+    const kindLabels = {
+      github: 'GitHub', web: 'Web', url: 'URL', arbol: 'Local library',
+      wikipedia: 'Wikipedia', arxiv: 'arXiv', docs: 'Docs', multi: 'Multi-source',
+      workspace: 'Workspace', workspace_list: 'Workspace files',
+      workspace_read: 'Workspace read', workspace_write: 'Workspace write',
+    };
+    const kindLabel = kindLabels[inv.kind] || inv.kind || 'Tool';
     const steps = (inv.steps || []).slice(-8);
     const sources = inv.sources || [];
     const items = inv.items || [];
     const statusIcon = inv.done ? '✓' : '●';
     const statusClass = inv.done ? 'ok' : 'live';
     card.innerHTML = `
-      <div class="tool-title">Research ${esc(kindLabel)}</div>
+      <summary class="tool-title">Research ${esc(kindLabel)} · ${esc(inv.done ? 'complete' : (inv.status || 'in progress'))}</summary>
+      <div class="investigation-body">
       <div class="investigation-status ${statusClass}"><span class="pulse"></span><span>${esc(inv.status || 'Working...')}</span></div>
       <div class="tool-meta">Query: ${esc(inv.query || '')}</div>
       ${steps.length ? `<div class="investigation-steps">${steps.map(s => `
@@ -679,6 +919,8 @@
         </div>`).join('')}</div>` : ''}
       ${sources.length ? `<div class="investigation-sources"><div class="tool-meta">Sources read (${sources.length})</div>${sources.map(s => `
         <div class="source-pill"><strong>[${esc(s.id||'S')}]</strong> ${esc(s.domain || s.kind || '')} — ${esc(s.title || '')}</div>`).join('')}</div>` : ''}
+      ${inv.result ? `<div class="tool-result">${esc(inv.result)}</div>` : ''}
+      </div>
     `;
     return card;
   }
@@ -695,7 +937,7 @@
     if (!el) { renderMessages(); return; }
     // Update reasoning
     let details = el.querySelector('.reasoning');
-    if (m.reasoning) {
+    if (m.reasoning && state.showReasoning) {
       if (!details) {
         details = document.createElement('details');
         details.className = 'reasoning';
@@ -706,16 +948,40 @@
         meta.insertAdjacentElement('afterend', details);
       }
       details.querySelector('.reasoning-body').textContent = m.reasoning;
-      if (m.reasoningStreaming) details.open = true;
+      if (m.reasoningStreaming && !m.reasoningAutoOpened) {
+        details.open = true;
+        m.reasoningAutoOpened = true;
+      }
+    } else if (details) {
+      details.remove();
     }
     const bubble = el.querySelector('.bubble');
+    bubble.classList.toggle('is-streaming', !!m.streaming);
     bubble.innerHTML = renderMarkdown(m.content || (m.reasoningStreaming ? '' : ''));
+    let oldCmd = el.querySelector('.cmd-plan-card');
+    if (m.cmdPlan) {
+      const newCmd = renderCmdPlanCard(m.cmdPlan, idx);
+      if (oldCmd) oldCmd.replaceWith(newCmd);
+      else el.appendChild(newCmd);
+    } else if (oldCmd) {
+      oldCmd.remove();
+    }
+    const oldToolInfo = el.querySelector('.tool-info-card');
+    if (m.toolInfo && state.showActivity) {
+      const newToolInfo = renderToolInfoCard(m.toolInfo);
+      if (oldToolInfo) oldToolInfo.replaceWith(newToolInfo);
+      else el.appendChild(newToolInfo);
+    } else if (oldToolInfo) {
+      oldToolInfo.remove();
+    }
     // refresh investigation card if present
     const oldInv = el.querySelector('.investigation-card');
-    if (m.investigation) {
+    if (m.investigation && state.showActivity) {
       const newInv = renderInvestigationCard(m.investigation);
       if (oldInv) oldInv.replaceWith(newInv);
       else el.appendChild(newInv);
+    } else if (oldInv) {
+      oldInv.remove();
     }
     scrollToBottom();
   }
@@ -723,7 +989,7 @@
   // ---------- Slash command local execution ----------
   function parseSlash(text) {
     const t = text.trim();
-    const m = t.match(/^\/(web|url|arbol|cmd|gh|wiki|arxiv|docs|multi)\b\s*([\s\S]*)$/);
+    const m = t.match(/^\/(web|url|arbol|cmd|gh|wiki|arxiv|docs|multi|create)\b\s*([\s\S]*)$/);
     if (!m) return null;
     return { cmd: m[1], arg: (m[2] || '').trim() };
   }
@@ -796,6 +1062,7 @@
       return;
     }
     const text = $('prompt').value.trim();
+    if (!text) return;
     // If in auto mode and not a slash command, but searchMode forces a specific mode, run investigation then ask model
     const slash = parseSlash(text);
     if (!slash && state.searchMode && state.searchMode !== 'auto') {
@@ -855,6 +1122,10 @@
     // Local slash tools: /web /url /arbol /cmd
     const slash = parseSlash(text);
     if (slash) {
+      if (slash.cmd === 'create') {
+        await sendToModel(true, false);
+        return;
+      }
       if (slash.cmd === 'cmd') {
         // Show plan card directly (no model call needed)
         try {
@@ -916,7 +1187,7 @@
     return -1;
   }
 
-  async function sendToModel(persistAfter = true) {
+  async function sendToModel(persistAfter = true, autoTools = true) {
     // Build messages payload (only role/content) for THIS chat only.
     const targetChatId = state.activeId;
     state.currentStreamChatId = targetChatId;
@@ -924,7 +1195,7 @@
       .filter(m => m.role === 'user' || m.role === 'assistant')
       .map(m => ({ role: m.role, content: m.content || '' }));
 
-    const assistantMsg = { role: 'assistant', content: '', reasoning: '', reasoningStreaming: false };
+    const assistantMsg = { role: 'assistant', content: '', reasoning: '', reasoningStreaming: false, streaming: true };
     state.messages.push(assistantMsg);
     renderMessages();
 
@@ -940,7 +1211,7 @@
         body: JSON.stringify({
           messages: payloadMessages,
           think: !!state.think,
-          auto_tools: true,
+          auto_tools: autoTools,
           conversation_id: targetChatId,
           search_mode: state.searchMode || 'auto',
         }),
@@ -987,6 +1258,7 @@
       }
     } finally {
       assistantMsg.reasoningStreaming = false;
+      assistantMsg.streaming = false;
       const sameChat = targetChatId === state.activeId;
       if (state.currentStreamChatId === targetChatId) state.currentStreamChatId = null;
       if (sameChat) {
@@ -1018,7 +1290,7 @@
     switch (eventName) {
       case 'status': {
         const text = data.message || data.status || '';
-        if (text) setStatus(text, data.phase === 'thinking' ? 'thinking' : '');
+        if (text) setStatus(text, data.phase === 'thinking' ? 'thinking' : (data.phase === 'search' || data.phase === 'reading' ? 'research' : ''));
         break;
       }
       case 'delta': {
@@ -1043,11 +1315,17 @@
         break;
       }
       case 'tool': {
+        if (data.plan) {
+          assistantMsg.cmdPlan = data.plan;
+          if (!assistantMsg.content) assistantMsg.content = 'The assistant proposed a command. Review it before execution.';
+          updateLastAssistantInDOM();
+          break;
+        }
         // tool status from backend tool-calling loop
         const name = data.name || data.tool || 'tool';
         const status = data.status || '';
         if (status === 'running') {
-          setStatus(`Tool: ${name}...`);
+          setStatus(`Tool: ${name}...`, 'research');
           assistantMsg._toolLive = assistantMsg._toolLive || { kind: name, query: data.query || '', status: `Executing ${name}...`, steps: [], sources: [], items: [], done:false };
           assistantMsg._toolLive.status = `Executing ${name}...`;
           if (data.query) assistantMsg._toolLive.query = data.query;
@@ -1055,13 +1333,33 @@
           assistantMsg.investigation = assistantMsg._toolLive;
         } else if (status === 'done') {
           setStatus(`Tool ${name} ready`);
-          if (assistantMsg._toolLive) { assistantMsg._toolLive.status = `Tool ${name} completed`; assistantMsg._toolLive.done = true; }
+          if (assistantMsg._toolLive) {
+            assistantMsg._toolLive.status = `Tool ${name} completed`;
+            assistantMsg._toolLive.done = true;
+            assistantMsg._toolLive.result = data.result || '';
+          }
+          if (name === 'workspace_write' || name === 'workspace_list') refreshWorkspace();
         }
         updateLastAssistantInDOM();
         break;
       }
       case 'meta': {
         if (data.note) setStatus(data.note);
+        if (data.note && data.note.startsWith('Workspace ready:')) {
+          state.workspaceAvailable = true;
+          $('workspaceFileCount').textContent = 'Workspace';
+          updateWorkspaceButton();
+          setWorkspacePanel(true, false);
+          refreshWorkspace();
+          assistantMsg.investigation = {
+            kind: 'workspace',
+            status: data.note,
+            steps: [],
+            sources: [],
+            items: [],
+            done: true,
+          };
+        }
         if (data.warning) console.warn(data.warning);
         if (data.sources && Array.isArray(data.sources)) {
           assistantMsg.toolInfo = assistantMsg.toolInfo || {};
@@ -1096,12 +1394,41 @@
     $('sendBtn').addEventListener('click', onSendClick);
 
     $('prompt').addEventListener('keydown', (e) => {
+      if (state.slashItems.length && e.key === 'ArrowDown') {
+        e.preventDefault();
+        state.slashIndex = (state.slashIndex + 1) % state.slashItems.length;
+        updateSlashMenu();
+        return;
+      }
+      if (state.slashItems.length && e.key === 'ArrowUp') {
+        e.preventDefault();
+        state.slashIndex = (state.slashIndex - 1 + state.slashItems.length) % state.slashItems.length;
+        updateSlashMenu();
+        return;
+      }
+      if (state.slashItems.length && (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey))) {
+        e.preventDefault();
+        selectSlashCommand(state.slashIndex);
+        return;
+      }
+      if (e.key === 'Escape' && state.slashItems.length) {
+        state.slashItems = [];
+        $('slashMenu').classList.add('hidden');
+        $('prompt').setAttribute('aria-expanded', 'false');
+        return;
+      }
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         onSendClick();
       }
     });
-    $('prompt').addEventListener('input', autoGrow);
+    $('prompt').addEventListener('input', () => {
+      state.slashIndex = 0;
+      autoGrow();
+      updateSlashMenu();
+    });
+    $('toggleThinking').addEventListener('click', () => toggleUiPreference('showReasoning'));
+    $('toggleActivity').addEventListener('click', () => toggleUiPreference('showActivity'));
 
     $('newChatBtn').addEventListener('click', createNewChat);
 
@@ -1112,6 +1439,9 @@
     };
     $('toggleSidebar').addEventListener('click', toggleSidebar);
     $('sidebarCloseBtn').addEventListener('click', toggleSidebar);
+    $('toggleWorkspace').addEventListener('click', () => setWorkspacePanel(!state.workspaceOpen));
+    $('closeWorkspaceBtn').addEventListener('click', () => setWorkspacePanel(false, false));
+    $('refreshWorkspaceBtn').addEventListener('click', refreshWorkspace);
 
     // Config modal open/close
     const openConfig = () => { $('configModal').classList.remove('hidden'); };
@@ -1279,6 +1609,11 @@
   }
 
   async function init() {
+    try {
+      state.showReasoning = localStorage.getItem('ichatty.showReasoning') !== 'false';
+      state.showActivity = localStorage.getItem('ichatty.showActivity') !== 'false';
+    } catch {}
+    updateVisibilityButtons();
     if (window.innerWidth <= 860) $('app').classList.add('sidebar-hidden');
     bindEvents();
     autoGrow();
@@ -1345,7 +1680,7 @@
           const msg = evt.data.message || 'Working...';
           msgObj.investigation.status = msg;
           msgObj.investigation.steps.push({ message: msg, url: evt.data.url || null, phase: evt.data.phase || '' });
-          setStatus(msg);
+          setStatus(msg, 'research');
           renderMessages();
         } else if (evt.event === 'results') {
           msgObj.investigation.items = evt.data.items || [];

@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve IChatty. This local-AI chat client was vibecoded, so small, clear, well-verified changes are especially appreciated.
+Thanks for helping improve IChatty. Focused, clearly explained, and well-verified changes make it easier for everyone to understand and maintain the project.
 
 ## Ground rules
 
@@ -105,4 +105,4 @@ When filing a bug, include:
 - Steps to reproduce, expected vs actual behavior.
 - Relevant logs from the UI `/api/logs` view (redact personal paths/URLs as needed). 
 
-Be kind and constructive. This is a collaborative vibecoded project.
+Be kind and constructive. Clear reports and focused changes help everyone collaborate.

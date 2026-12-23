@@ -356,40 +356,13 @@ pub async fn investigate(State(state): State<AppState>, Json(payload): Json<Inve
             yield Ok::<Event, Infallible>(sse_event("done", json!(res)));
         } else if kind == "multi" {
             let sources = if multi_sources_cfg.is_empty() { vec!["web".into(),"wikipedia".into(),"github".into()] } else { multi_sources_cfg.clone() };
-            yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"search","message": format!("Multi-source research: {} ({} sources)", q, sources.join(", ")), "url": ""})));
-            let mut all_items: Vec<tools::WebResult> = Vec::new();
-            let mut all_sources: Vec<tools::EvidenceSource> = Vec::new();
-            let mut notes: Vec<String> = Vec::new();
-            for src_name in sources.iter() {
-                yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"search","message": format!("Querying source: {}", src_name), "url": ""})));
-                let r = match src_name.as_str() {
-                    "web" => tools::tool_web(&client, &q).await,
-                    "github" => tools::tool_github(&client, &q).await,
-                    "wikipedia" => tools::tool_wikipedia(&client, &q).await,
-                    "arxiv" => tools::tool_arxiv(&client, &q).await,
-                    "docs" => tools::tool_docs(&client, &q).await,
-                    "arbol" => tools::tool_arbol(&library_path, &q).await,
-                    _ => continue,
-                };
-                if r.ok {
-                    notes.push(format!("{}: {} source(s)", src_name, r.sources.len()));
-                    for it in r.items.iter().take(2) { all_items.push(it.clone()); }
-                    yield Ok::<Event, Infallible>(sse_event("results", json!({"tool": src_name, "query": q, "items": r.items})));
-                    for mut s in r.sources {
-                        let next_id = format!("S{}", all_sources.len() + 1);
-                        s.id = next_id;
-                        yield Ok::<Event, Infallible>(sse_event("source", json!(s)));
-                        all_sources.push(s);
-                        if all_sources.len() >= 8 { break; }
-                    }
-                } else {
-                    notes.push(format!("{}: {}", src_name, r.error.unwrap_or_else(|| "no results".into())));
-                }
-                if all_sources.len() >= 8 { break; }
+            yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"search","message": format!("Searching {} sources in parallel: {}", sources.join(", "), q), "url": ""})));
+            let res = tools::tool_multi(&client, &library_path, &q, &sources).await;
+            yield Ok::<Event, Infallible>(sse_event("results", json!({"tool":"multi","query": q, "items": res.items})));
+            for source in &res.sources {
+                yield Ok::<Event, Infallible>(sse_event("source", json!(source)));
             }
-            let header = format!("MULTI-SOURCE RESEARCH for: {}", q);
-            let context = tools::build_context(&header, &all_sources, &notes.join(" | "));
-            yield Ok::<Event, Infallible>(sse_event("done", json!(tools::ToolResponse { ok: !all_sources.is_empty(), tool: "multi".into(), query: q, context, items: all_items, sources: all_sources, error: None })));
+            yield Ok::<Event, Infallible>(sse_event("done", json!(res)));
         } else {
             yield Ok::<Event, Infallible>(sse_event("error", json!({"message": format!("Unknown investigation type: {}", kind)})));
         }
@@ -416,25 +389,70 @@ pub struct CmdExecReq {
 }
 
 pub async fn tool_cmd_exec(State(state): State<AppState>, Json(payload): Json<CmdExecReq>) -> impl IntoResponse {
-    // No model lock here; command runs locally. The result may be sent to the model later by /chat.
-    // If the conversation has a workspace folder (created via /create), run the command from
-    // that folder so files created there can be executed directly.
     let cwd = {
         let st = state.storage.lock().await;
         let target = payload
             .conversation_id
             .clone()
             .or_else(|| st.active_conversation_id.clone());
-        match target {
-            Some(id) => {
-                let dir = storage::Storage::workspace_dir(&id);
-                if dir.is_dir() { Some(dir) } else { None }
-            }
-            None => None,
+        let Some(id) = target else {
+            return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "No conversation selected"}))).into_response();
+        };
+        if !st.conversations.iter().any(|conversation| conversation.id == id) {
+            return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "Unknown conversation"}))).into_response();
         }
+        let Some(dir) = storage::Storage::existing_workspace_dir(&id) else {
+            return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "Create a workspace with /create before running commands."}))).into_response();
+        };
+        dir
     };
-    let res = tools::exec_cmd(&payload.command, cwd.as_deref()).await;
-    Json(res)
+    let res = tools::exec_cmd(&payload.command, Some(&cwd)).await;
+    Json(res).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorkspaceListReq {
+    pub conversation_id: String,
+    #[serde(default)]
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorkspaceReadReq {
+    pub conversation_id: String,
+    pub path: String,
+}
+
+async fn workspace_root(state: &AppState, conversation_id: &str) -> Result<std::path::PathBuf, Response> {
+    let st = state.storage.lock().await;
+    if !st.conversations.iter().any(|conversation| conversation.id == conversation_id) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "Unknown conversation"}))).into_response());
+    }
+    storage::Storage::existing_workspace_dir(conversation_id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "Workspace not found"}))).into_response()
+    })
+}
+
+pub async fn workspace_list(State(state): State<AppState>, Json(payload): Json<WorkspaceListReq>) -> Response {
+    let root = match workspace_root(&state, &payload.conversation_id).await {
+        Ok(root) => root,
+        Err(response) => return response,
+    };
+    match tools::workspace_list(&root, &payload.path) {
+        Ok(files) => Json(json!({"ok": true, "files": files})).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": error.to_string()}))).into_response(),
+    }
+}
+
+pub async fn workspace_read(State(state): State<AppState>, Json(payload): Json<WorkspaceReadReq>) -> Response {
+    let root = match workspace_root(&state, &payload.conversation_id).await {
+        Ok(root) => root,
+        Err(response) => return response,
+    };
+    match tools::workspace_read(&root, &payload.path) {
+        Ok(content) => Json(json!({"ok": true, "path": payload.path, "content": content})).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": error.to_string()}))).into_response(),
+    }
 }
 
 // ---------- History endpoints ----------
@@ -564,6 +582,7 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
     // Build messages for the local AI model (OpenAI format). Keep same system prefix for cache.
     let mut model_messages: Vec<Value> = Vec::new();
     model_messages.push(json!({"role": "system", "content": system_prompt}));
+    model_messages.push(json!({"role": "system", "content": "Tool use guidance: choose only tools relevant to the user's goal. Use docs_search for technical/API documentation, github_search for repositories and project examples, arxiv_search for academic papers, web_search for current/general information, wikipedia_search for background, search_arbol for the user's local library, and multi_search for questions that benefit from independent sources. Cite research claims with the returned [S#] IDs. For coding tasks, use workspace_list/workspace_read before editing and workspace_write only inside the active chat workspace. Never claim files changed unless a write tool succeeded. When reporting workspace paths, quote the exact path returned by the tool and identify it as relative to the workspace; do not prepend a slash. Do not execute shell commands; use propose_cmd and wait for explicit user confirmation."}));
 
     // Apply slash-command tool augmentation on the latest user message.
     let mut messages = payload.messages.clone();
@@ -577,13 +596,27 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
                 tool_res.context.clone()
             };
             if let Some(last_mut) = messages.iter_mut().rev().find(|m| m.role == "user") {
+                let instructions = if tool_res.tool == "create" && tool_res.ok {
+                    "The user invoked /create. This creates an empty workspace for the current chat; no project files have been created yet. Confirm the workspace path from the context and ask what they want to build. Do not say that evidence is missing."
+                } else if tool_res.tool == "create" {
+                    "The user invoked /create, but workspace creation failed. Clearly report the error from the context; do not claim a workspace was created."
+                } else {
+                    "Answer using ONLY the context above when relevant. Cite sources as [S1], [S2]. If evidence is missing, reply exactly: \"Not found in reviewed sources\" and explain what was missing. Do not invent links."
+                };
                 let enriched = format!(
-                    "{}\n\n[TOOL CONTEXT]\n{}\n\n[INSTRUCTIONS]\nAnswer using ONLY the context above when relevant. Cite sources as [S1], [S2]. If evidence is missing, reply exactly: \"Not found in reviewed sources\" and explain what was missing. Do not invent links.",
+                    "{}\n\n[TOOL CONTEXT]\n{}\n\n[INSTRUCTIONS]\n{}",
                     trimmed,
-                    trim_to_chars(&ctx, MAX_CONTEXT_CHARS)
+                    trim_to_chars(&ctx, MAX_CONTEXT_CHARS),
+                    instructions
                 );
                 last_mut.content = enriched;
-                tool_context_note = Some(format!("Tool /{} executed ({} source(s)).", tool_res.tool, tool_res.sources.len()));
+                tool_context_note = Some(if tool_res.tool == "create" && tool_res.ok {
+                    format!("Workspace ready: {}", tool_res.context)
+                } else if tool_res.tool == "create" {
+                    format!("Could not create workspace: {}", tool_res.error.as_deref().unwrap_or("unknown error"))
+                } else {
+                    format!("Tool /{} executed ({} source(s)).", tool_res.tool, tool_res.sources.len())
+                });
             }
         } else if trimmed.starts_with("/cmd ") {
             let cmd = trimmed.strip_prefix("/cmd ").unwrap_or("").trim();
@@ -618,7 +651,6 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
 
     // Spawned stream that performs the request and forwards SSE.
     let client = state.client.clone();
-    let think = payload.think;
     let auto_tools = payload.auto_tools;
 
     let stream = async_stream::stream! {
@@ -639,10 +671,11 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
         push_log(&state, json!({"ts": now_ts(), "kind":"model_request", "chat_id": conv_id.clone().unwrap_or_default(), "url": format!("{}/chat/completions", api_url), "think": think, "auto_tools": auto_tools, "messages": working_messages.iter().map(|m| json!({"role": m.get("role"), "content_preview": m.get("content").and_then(|c| c.as_str()).map(|t| trim_to_chars(t, 400)).unwrap_or_default()})).collect::<Vec<_>>()})).await;
 
         if auto_tools {
+            let mode_tools = tool_definitions_for_mode(&search_mode);
             loop {
                 if tool_round >= max_tool_rounds { break; }
                 yield Ok::<Event, Infallible>(sse_event("status", json!({"phase":"thinking","message": if tool_round == 0 { "Thinking..." } else { "Analyzing tool results..." }})));
-                match request_model_once(&client, &api_url, &working_messages, think, false, true).await {
+                match request_model_once(&client, &api_url, &working_messages, think, false, Some(&mode_tools)).await {
                     Ok(OneShot::ToolCalls { tool_calls, assistant_content, reasoning }) => {
                         tool_round += 1;
                         // Filter tool calls according to the active search mode.
@@ -651,7 +684,9 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
                             .into_iter()
                             .filter(|tc| {
                                 let name = tc.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()).unwrap_or("");
-                                allowed.contains(&name) || name.is_empty()
+                                allowed.contains(&name)
+                                    || matches!(name, "workspace_list" | "workspace_read" | "workspace_write")
+                                    || name.is_empty()
                             })
                             .collect();
                         if tool_calls.is_empty() {
@@ -676,11 +711,28 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
                                 else if name == "read_url" { query_hint.to_string() }
                                 else { String::new() };
                             yield Ok::<Event, Infallible>(sse_event("tool", json!({"name": name, "status":"running", "query": query_hint, "url": url_hint})));
-                            let tool_result = execute_tool_call(&client, &config.library_path, name, &args).await;
+                            let workspace = conv_id
+                                .as_deref()
+                                .and_then(storage::Storage::existing_workspace_dir);
+                            let tool_result = execute_tool_call(&client, &config.library_path, workspace.as_deref(), name, &args).await;
+                            if name == "propose_cmd" {
+                                if let Some(plan) = tool_result.get("plan") {
+                                    yield Ok::<Event, Infallible>(sse_event("tool", json!({"tool":"cmd", "plan": plan})));
+                                }
+                            }
                             // emit sources for UI
                             if let Some(sources) = tool_result.get("sources") {
                                 yield Ok::<Event, Infallible>(sse_event("meta", json!({"note": format!("{} completed", name), "sources": sources})));
                             }
+                            let result_note = if let Some(files) = tool_result.get("files").and_then(Value::as_array) {
+                                format!("{} file(s) in workspace", files.len())
+                            } else if let Some(path) = tool_result.get("path").and_then(Value::as_str) {
+                                format!("{} {}", name, path)
+                            } else if let Some(error) = tool_result.get("error").and_then(Value::as_str) {
+                                format!("{}: {}", name, error)
+                            } else {
+                                format!("{} completed", name)
+                            };
                             let content = serde_json::to_string(&tool_result).unwrap_or_else(|_| "{\"error\":\"serialization\"}".into());
                             working_messages.push(json!({
                                 "role": "tool",
@@ -688,7 +740,7 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
                                 "name": name,
                                 "content": trim_to_chars(&content, MAX_CONTEXT_CHARS),
                             }));
-                            yield Ok::<Event, Infallible>(sse_event("tool", json!({"name": name, "status":"done"})));
+                            yield Ok::<Event, Infallible>(sse_event("tool", json!({"name": name, "status":"done", "result": result_note})));
                         }
                         // Emit reasoning (if any) from the tool-call assistant message.
                         if let Some(r) = reasoning {
@@ -726,7 +778,7 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
         }
 
         // Final streaming request
-        let body = build_chat_body(&working_messages, think, true, false);
+        let body = build_chat_body(&working_messages, think, true, None);
         let endpoint = format!("{}/chat/completions", api_url.trim_end_matches('/'));
         let resp = match client.post(&endpoint).json(&body).send().await {
             Ok(r) => r,
@@ -818,7 +870,7 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
         .into_response()
 }
 
-fn build_chat_body(messages: &[Value], think: bool, stream: bool, include_tools: bool) -> Value {
+fn build_chat_body(messages: &[Value], think: bool, stream: bool, tools: Option<&[Value]>) -> Value {
     let mut body = json!({
         "messages": messages,
         "stream": stream,
@@ -828,8 +880,8 @@ fn build_chat_body(messages: &[Value], think: bool, stream: bool, include_tools:
     if stream {
         body["stream_options"] = json!({"include_usage": true});
     }
-    if include_tools {
-        body["tools"] = json!(tool_definitions());
+    if let Some(tools) = tools {
+        body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
         body["parallel_tool_calls"] = json!(false);
     }
@@ -837,7 +889,7 @@ fn build_chat_body(messages: &[Value], think: bool, stream: bool, include_tools:
 }
 
 fn allowed_tool_names(search_mode: &str) -> Vec<&'static str> {
-    match search_mode {
+    let mut names = match search_mode {
         "web" => vec!["web_search", "read_url", "propose_cmd"],
         "github" => vec!["github_search", "propose_cmd"],
         "wikipedia" => vec!["wikipedia_search", "propose_cmd"],
@@ -849,19 +901,38 @@ fn allowed_tool_names(search_mode: &str) -> Vec<&'static str> {
             "web_search", "github_search", "wikipedia_search", "arxiv_search",
             "docs_search", "read_url", "search_arbol", "multi_search", "propose_cmd",
         ],
-    }
+    };
+    names.extend(["workspace_list", "workspace_read", "workspace_write"]);
+    names
+}
+
+fn tool_definitions_for_mode(search_mode: &str) -> Vec<Value> {
+    let allowed = allowed_tool_names(search_mode);
+    tool_definitions()
+        .into_iter()
+        .filter(|definition| {
+            definition
+                .get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|name| allowed.contains(&name))
+        })
+        .collect()
 }
 
 fn tool_definitions() -> Vec<Value> {
     vec![
-        json!({"type":"function","function":{"name":"web_search","description":"Search the web (DuckDuckGo) and read top sources. Returns verified evidence [S#].","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
-        json!({"type":"function","function":{"name":"github_search","description":"Search repositories on GitHub and read READMEs. Evidence [S#].","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
+        json!({"type":"function","function":{"name":"web_search","description":"Search current/general web information, then read top pages. Use for recent facts or broad topics. Returns evidence with [S#] citations.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
+        json!({"type":"function","function":{"name":"github_search","description":"Find public GitHub repositories and inspect their READMEs. Use for open-source projects, libraries, and implementation examples; not for general web research.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
         json!({"type":"function","function":{"name":"wikipedia_search","description":"Search Wikipedia (ES/EN) and return extracts with evidence [S#].","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
-        json!({"type":"function","function":{"name":"arxiv_search","description":"Search papers on arXiv and return summaries with evidence [S#].","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
-        json!({"type":"function","function":{"name":"docs_search","description":"Search technical documentation and read sources [S#].","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
+        json!({"type":"function","function":{"name":"arxiv_search","description":"Search academic and scientific papers on arXiv. Use for research literature and papers, not ordinary how-to questions.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
+        json!({"type":"function","function":{"name":"docs_search","description":"Search official technical documentation and read relevant pages. Prefer this for APIs, languages, frameworks, and version-specific usage.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
         json!({"type":"function","function":{"name":"read_url","description":"Read a URL and return clean content as evidence [S1].","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}}),
         json!({"type":"function","function":{"name":"search_arbol","description":"Search the local library (.md/.txt) and return evidence [S#].","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}),
         json!({"type":"function","function":{"name":"multi_search","description":"Search multiple sources (web/wikipedia/github/docs/arxiv) and combine evidence [S#]. Use it to investigate deeply.","parameters":{"type":"object","properties":{"query":{"type":"string"},"sources":{"type":"array","items":{"type":"string"}}},"required":["query"]}}}),
+        json!({"type":"function","function":{"name":"workspace_list","description":"List files in the active conversation's workspace. Use before reading or editing project files. Paths are relative to the workspace root.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Optional relative directory path; omit for workspace root"}}}}}),
+        json!({"type":"function","function":{"name":"workspace_read","description":"Read a UTF-8 file from the active conversation's workspace (maximum 1 MB). Path must be relative to the workspace root.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}),
+        json!({"type":"function","function":{"name":"workspace_write","description":"Create or replace a UTF-8 file inside the active conversation's workspace (maximum 1 MB). Use only after inspecting relevant files and explaining intended changes. Path must be relative to the workspace root.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}),
         json!({"type":"function","function":{"name":"propose_cmd","description":"Propose a local command plan. The command is not executed until the user confirms it in the UI.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}),
     ]
 }
@@ -878,17 +949,17 @@ async fn request_model_once(
     messages: &[Value],
     think: bool,
     stream: bool,
-    include_tools: bool,
+    tools: Option<&[Value]>,
 ) -> Result<OneShot, String> {
     let endpoint = format!("{}/chat/completions", api_url.trim_end_matches('/'));
-    let body = build_chat_body(messages, think, stream, include_tools);
+    let body = build_chat_body(messages, think, stream, tools);
     let resp = client.post(&endpoint).json(&body).send().await.map_err(|e| e.to_string())?;
     let status = resp.status();
     let text = resp.text().await.map_err(|e| e.to_string())?;
     if !status.is_success() {
         // If tools not supported, signal fallback
         let lower = text.to_lowercase();
-        if include_tools && (lower.contains("tool") || lower.contains("unknown") || lower.contains("not supported") || lower.contains("invalid")) {
+        if tools.is_some() && (lower.contains("tool") || lower.contains("unknown") || lower.contains("not supported") || lower.contains("invalid")) {
             return Ok(OneShot::NoToolSupport);
         }
         return Err(format!("HTTP {}: {}", status, trim_to_chars(&text, 800)));
@@ -909,7 +980,7 @@ async fn request_model_once(
 
 
 
-async fn execute_tool_call(client: &reqwest::Client, library_path: &str, name: &str, args: &Value) -> Value {
+async fn execute_tool_call(client: &reqwest::Client, library_path: &str, workspace: Option<&std::path::Path>, name: &str, args: &Value) -> Value {
     match name {
         "web_search" => json!(tools::tool_web(client, args.get("query").and_then(|v| v.as_str()).unwrap_or("")).await),
         "github_search" => json!(tools::tool_github(client, args.get("query").and_then(|v| v.as_str()).unwrap_or("")).await),
@@ -924,6 +995,31 @@ async fn execute_tool_call(client: &reqwest::Client, library_path: &str, name: &
             json!(tools::tool_multi(client, library_path, q, &sources).await)
         }
         "propose_cmd" => { let command = args.get("command").and_then(|v| v.as_str()).unwrap_or(""); json!({"ok": true, "tool":"propose_cmd", "plan": tools::plan_cmd(command), "note":"Proposed command; requires user confirmation in the UI."}) }
+        "workspace_list" => match workspace {
+            Some(root) => match tools::workspace_list(root, args.get("path").and_then(Value::as_str).unwrap_or("")) {
+                Ok(files) => json!({"ok": true, "tool":"workspace_list", "files": files}),
+                Err(error) => json!({"ok": false, "tool":"workspace_list", "error": error.to_string()}),
+            },
+            None => json!({"ok": false, "tool":"workspace_list", "error":"Create a workspace with /create first."}),
+        },
+        "workspace_read" => match workspace {
+            Some(root) => match tools::workspace_read(root, args.get("path").and_then(Value::as_str).unwrap_or("")) {
+                Ok(content) => json!({"ok": true, "tool":"workspace_read", "path": args.get("path"), "content": content}),
+                Err(error) => json!({"ok": false, "tool":"workspace_read", "error": error.to_string()}),
+            },
+            None => json!({"ok": false, "tool":"workspace_read", "error":"Create a workspace with /create first."}),
+        },
+        "workspace_write" => match workspace {
+            Some(root) => {
+                let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+                let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+                match tools::workspace_write(root, path, content) {
+                    Ok(()) => json!({"ok": true, "tool":"workspace_write", "path": path, "bytes": content.len()}),
+                    Err(error) => json!({"ok": false, "tool":"workspace_write", "error": error.to_string()}),
+                }
+            }
+            None => json!({"ok": false, "tool":"workspace_write", "error":"Create a workspace with /create first."}),
+        },
         _ => json!({"ok": false, "error": format!("Unknown tool: {name}")}),
     }
 }
@@ -944,8 +1040,20 @@ async fn maybe_run_slash_tool(state: &AppState, library_path: &str, text: &str, 
                 error: Some("No active conversation for /create".into()),
             });
         };
-        let dir = storage::Storage::workspace_dir(conv_id);
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = match storage::Storage::create_workspace(conv_id) {
+            Ok(dir) => dir,
+            Err(error) => {
+            return Some(tools::ToolResponse {
+                ok: false,
+                tool: "create".to_string(),
+                query: String::new(),
+                context: String::new(),
+                items: vec![],
+                sources: vec![],
+                    error: Some(format!("Could not create workspace: {error}")),
+            });
+            }
+        };
         return Some(tools::ToolResponse {
             ok: true,
             tool: "create".to_string(),
@@ -981,5 +1089,46 @@ async fn maybe_run_slash_tool(state: &AppState, library_path: &str, text: &str, 
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool_names(tools: &[Value]) -> Vec<&str> {
+        tools
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn configured_search_mode_limits_tools_sent_to_model() {
+        let docs_definitions = tool_definitions_for_mode("docs");
+        let docs = tool_names(&docs_definitions);
+        assert!(docs.contains(&"docs_search"));
+        assert!(!docs.contains(&"web_search"));
+        assert!(docs.contains(&"propose_cmd"));
+        assert!(docs.contains(&"workspace_read"));
+
+        let web_definitions = tool_definitions_for_mode("web");
+        let web = tool_names(&web_definitions);
+        assert!(web.contains(&"web_search"));
+        assert!(web.contains(&"read_url"));
+        assert!(!web.contains(&"github_search"));
+    }
+
+    #[test]
+    fn chat_body_includes_only_the_selected_tool_schemas() {
+        let selected = vec![tool_definitions()
+            .into_iter()
+            .find(|tool| tool["function"]["name"] == "docs_search")
+            .unwrap()];
+
+        let body = build_chat_body(&[], false, false, Some(&selected));
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tools"][0]["function"]["name"], "docs_search");
+        assert!(build_chat_body(&[], false, false, None).get("tools").is_none());
+    }
 }
 

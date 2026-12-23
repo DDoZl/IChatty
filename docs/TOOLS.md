@@ -84,22 +84,26 @@ Notes:
 ### `/multi <query>` (multi-source research)
 - **Endpoint**: `POST /api/tools/multi` `{ "query": string, "sources"?: string[], "library_path"?: string }`
 - **Implementation**: `tools::tool_multi` (also used by `/api/investigate` with streaming progress).
-- **Behavior**: runs selected sources in order (`web`, `github`, `wikipedia`, `arxiv`, `docs`, `arbol`), merges items/sources, re-numbers merged sources to `S1..Sn`, caps total sources (max ~8).
+- **Behavior**: runs selected sources concurrently (`web`, `github`, `wikipedia`, `arxiv`, `docs`, `arbol`), then merges in configured order, re-numbers merged sources to `S1..Sn`, and caps total sources (max ~8).
 - **Config default**: `config.multi_sources` (default: web, wikipedia, github, docs).
 - **Output**: combined `multi` context with per-source notes.
 
 ### `/cmd <command>` (plan/execute with confirmation)
 - **Plan endpoint**: `POST /api/tools/cmd/plan` `{ "command": string }` -> `tools::plan_cmd`.
-- **Execute endpoint**: `POST /api/tools/cmd/exec` `{ "command": string }` -> `tools::exec_cmd`. The command runs with the current conversation's workspace folder as cwd (if it exists, created via `/create`).
+- **Execute endpoint**: `POST /api/tools/cmd/exec` `{ "command": string }` -> `tools::exec_cmd`. Execution requires an existing workspace for the selected conversation and runs with that directory as cwd.
 - **Behavior**:
   - Planning returns `{ command, shell: "bash -lc", note }` and does not run anything.
   - Execution runs locally with `bash -lc`, **30s timeout**, kills on timeout, and trims stdout/stderr to 8000 chars.
 - **Safety**: execution must only be triggered after explicit user confirmation in the UI. Treat commands as untrusted input.
+  - Cwd is not a sandbox: a shell command can still read/write elsewhere on the machine. Only confirm commands you trust.
 
 ### `/create` (workspace folder for the chat)
 - **Endpoint**: handled server-side in `api.rs::maybe_run_slash_tool` (slash command, no HTTP route).
 - **Behavior**: creates a workspace folder for the current conversation at `Storage::workspace_dir(chat_id)` (under the data dir, `workspaces/<chat_id>`) and returns its path in the `[TOOL CONTEXT]` block.
+- **UI**: opens the chat's right-hand file explorer. Select a file to see a read-only preview; the Files button toggles the panel.
+- **Explorer endpoints**: `POST /api/workspace/list` `{ "conversation_id": string, "path"?: string }` and `POST /api/workspace/read` `{ "conversation_id": string, "path": string }`. They only expose workspaces for existing conversations and reuse the same relative-path and symlink protections as model file tools.
 - **Command execution cwd**: `POST /api/tools/cmd/exec` resolves the current conversation's workspace folder (if it exists) and runs commands with that folder as the working directory. For Python, `python3 hola.py` then runs inside the folder.
+- **Model file tools**: `workspace_list`, `workspace_read`, and `workspace_write` are available during auto tool-calling. They operate only on relative workspace paths, reject symlink escapes, and cap files at 1 MB.
 
 ## Model tool-calling names
 
@@ -113,6 +117,7 @@ When `POST /api/chat` runs the auto tool loop, it advertises these tool names to
 - `read_url` -> `tools::tool_url`
 - `search_arbol` -> `tools::tool_arbol`
 - `multi_search` -> `tools::tool_multi`
+- `workspace_list`, `workspace_read`, `workspace_write` -> scoped file operations in the current chat workspace
 - `propose_cmd` -> returns a command plan (no execution)
 
 The local AI model must support OpenAI-compatible tool calls; otherwise the server falls back to normal streaming.
@@ -143,7 +148,7 @@ Adding a tool usually touches several places. Use this checklist:
    - Keep argument names simple and consistent (`query`, `url`, etc.).
 
 5. **Update the UI (`static/app.js`, `static/index.html`)**
-   - Add a slash command (e.g. `/create`) to the datalist in the composer and document it.
+   - Add slash commands to the frontend `SLASH_COMMANDS` catalog and document them.
    - Handle rendering of results/sources if the tool has a special shape.
 
 6. **Document it**

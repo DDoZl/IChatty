@@ -56,6 +56,7 @@
           </button>
           <button class="btn btn-ghost" id="openConfigBtn">Config</button>
           <button class="btn btn-ghost" id="btnLogs" title="View API and prompt logs">Logs</button>
+          <button class="btn btn-ghost hidden" id="toggleWorkspace" aria-controls="workspaceSidebar" aria-expanded="false" title="Open this chat's project files">Files</button>
         </div>
       </header>
 
@@ -84,26 +85,39 @@
           </div>
         </div>
         <div class="composer">
-          <textarea id="prompt" class="prompt" rows="1" placeholder="Write a message... (Enter to send, Shift+Enter for a new line)" list="slashCommands"></textarea>
+          <textarea id="prompt" class="prompt" rows="1" placeholder="Write a message... (Enter to send, Shift+Enter for a new line)" aria-label="Message" aria-controls="slashMenu" aria-expanded="false" aria-autocomplete="list"></textarea>
           <button class="btn btn-send" id="sendBtn">Send</button>
         </div>
-        <div class="composer-hint">The local AI server handles one request at a time. Web, URL, and local library contexts are trimmed to 12,000 characters.</div>
+        <div class="slash-menu hidden" id="slashMenu" role="listbox" aria-label="Chat tools"></div>
+        <div class="tool-row composer-controls">
+          <div class="tool-left">
+            <button type="button" class="chip chip-toggle" id="toggleThinking" title="Show or hide reasoning text actually provided by the model" aria-pressed="true">Reasoning</button>
+            <button type="button" class="chip chip-toggle active" id="toggleActivity" title="Show or hide research and tool details" aria-pressed="true">Tool activity</button>
+          </div>
+        </div>
+        <div class="composer-hint">Use /create to open a project workspace. Files stay in that chat's workspace; commands require confirmation. Tool context is limited to 12,000 characters.</div>
       </footer>
     </main>
-  </div>
 
-  <datalist id="slashCommands">
-    <option value="/web"></option>
-    <option value="/gh"></option>
-    <option value="/url"></option>
-    <option value="/arbol"></option>
-    <option value="/wiki"></option>
-    <option value="/arxiv"></option>
-    <option value="/docs"></option>
-    <option value="/multi"></option>
-    <option value="/cmd"></option>
-    <option value="/create"></option>
-  </datalist>
+    <aside class="workspace-sidebar" id="workspaceSidebar" aria-label="Project workspace files">
+      <div class="workspace-sidebar-head">
+        <div>
+          <div class="workspace-sidebar-title">Project files</div>
+          <div class="workspace-sidebar-sub" id="workspaceFileCount">Workspace</div>
+        </div>
+        <div class="row gap">
+          <button class="btn btn-ghost btn-small" id="refreshWorkspaceBtn" title="Refresh files">↻</button>
+          <button class="btn btn-ghost btn-small" id="closeWorkspaceBtn" title="Close files panel">✕</button>
+        </div>
+      </div>
+      <div class="workspace-tree" id="workspaceTree" role="list" aria-label="Workspace file tree">
+        <div class="workspace-empty">Create a workspace with /create to see its files.</div>
+      </div>
+      <section class="workspace-preview" id="workspacePreview" aria-live="polite">
+        <div class="workspace-empty">Select a file to preview it here.</div>
+      </section>
+    </aside>
+  </div>
 
   <div class="modal hidden" id="configModal">
     <div class="modal-backdrop" id="configBackdrop"></div>
@@ -120,7 +134,7 @@
       </div>
       <div class="modal-body">
         <label class="field-label">Local AI API URL</label>
-        <input id="apiUrl" class="input" type="text" placeholder="http://localhost:8080/v1" />
+        <input id="apiUrl" class="input" type="text" placeholder="http://192.168.1.9:8080/v1" />
         <label class="field-label" style="margin-top:8px;">Local library path</label>
         <input id="libraryPath" class="input" type="text" placeholder="~/Documents/AI_Library" />
         <label class="field-label" style="margin-top:8px;">Search mode</label>

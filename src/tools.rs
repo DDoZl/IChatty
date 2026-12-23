@@ -2,7 +2,12 @@ use crate::storage::{expand_tilde, trim_to_chars, MAX_CONTEXT_CHARS};
 use anyhow::{anyhow, Context, Result};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::PathBuf, process::Stdio};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+};
 use tokio::process::Command;
 use walkdir::WalkDir;
 
@@ -871,21 +876,25 @@ pub async fn tool_multi(client: &reqwest::Client, library_path: &str, query: &st
     if q.is_empty() {
         return ToolResponse { ok:false, tool:"multi".into(), query:q.into(), context:String::new(), items:vec![], sources:vec![], error: Some("Empty query".into()) };
     }
+    let srcs = if sources.is_empty() { vec!["web".to_string(), "wikipedia".to_string()] } else { sources.to_vec() };
+    let results = futures::future::join_all(srcs.iter().map(|src| async move {
+        let result = match src.as_str() {
+            "web" => Some(tool_web(client, q).await),
+            "github" => Some(tool_github(client, q).await),
+            "wikipedia" => Some(tool_wikipedia(client, q).await),
+            "arxiv" => Some(tool_arxiv(client, q).await),
+            "docs" => Some(tool_docs(client, q).await),
+            "arbol" => Some(tool_arbol(library_path, q).await),
+            _ => None,
+        };
+        (src, result)
+    })).await;
+
     let mut all_sources: Vec<EvidenceSource> = Vec::new();
     let mut all_items: Vec<WebResult> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
-    let srcs = if sources.is_empty() { vec!["web".to_string(), "wikipedia".to_string()] } else { sources.to_vec() };
-
-    for src in srcs.iter() {
-        let r = match src.as_str() {
-            "web" => tool_web(client, q).await,
-            "github" => tool_github(client, q).await,
-            "wikipedia" => tool_wikipedia(client, q).await,
-            "arxiv" => tool_arxiv(client, q).await,
-            "docs" => tool_docs(client, q).await,
-            "arbol" => tool_arbol(library_path, q).await,
-            _ => continue,
-        };
+    for (src, result) in results {
+        let Some(r) = result else { continue };
         if r.ok {
             notes.push(format!("{}: {} source(s)", src, r.sources.len()));
             for mut s in r.sources {
@@ -1042,6 +1051,120 @@ pub async fn fetch_github_readme(client: &reqwest::Client, full_name: &str) -> R
     Err(anyhow!("README not found"))
 }
 
+const MAX_WORKSPACE_FILE_BYTES: u64 = 1_000_000;
+
+fn workspace_relative_path(path: &str, allow_empty: bool) -> Result<PathBuf> {
+    let path = Path::new(path);
+    if path.as_os_str().is_empty() && allow_empty {
+        return Ok(PathBuf::new());
+    }
+    if path.as_os_str().is_empty()
+        || path.is_absolute()
+        || path.components().any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(anyhow!("Use a relative path inside the workspace"));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn canonical_workspace(root: &Path) -> Result<PathBuf> {
+    let root = root.canonicalize().context("Workspace does not exist")?;
+    if !root.is_dir() {
+        return Err(anyhow!("Workspace path is not a directory"));
+    }
+    Ok(root)
+}
+
+fn resolve_workspace_path(root: &Path, relative: &Path, allow_root: bool) -> Result<PathBuf> {
+    let root = canonical_workspace(root)?;
+    if relative.as_os_str().is_empty() && allow_root {
+        return Ok(root);
+    }
+    let candidate = root.join(relative);
+    let resolved = candidate.canonicalize().context("Workspace path does not exist")?;
+    if !resolved.starts_with(&root) {
+        return Err(anyhow!("Workspace paths cannot escape the workspace"));
+    }
+    Ok(resolved)
+}
+
+pub fn workspace_list(root: &Path, path: &str) -> Result<Vec<String>> {
+    let relative = workspace_relative_path(path, true)?;
+    let directory = resolve_workspace_path(root, &relative, true)?;
+    if !directory.is_dir() {
+        return Err(anyhow!("Workspace path is not a directory"));
+    }
+    let root = canonical_workspace(root)?;
+    let mut entries = Vec::new();
+    for entry in WalkDir::new(directory).follow_links(false).max_depth(3).into_iter().filter_map(Result::ok) {
+        if entry.path() == root {
+            continue;
+        }
+        let relative = entry.path().strip_prefix(&root)?.to_string_lossy();
+        let display = if entry.file_type().is_dir() {
+            format!("{relative}/")
+        } else {
+            relative.into_owned()
+        };
+        entries.push(display);
+        if entries.len() >= 200 {
+            break;
+        }
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+pub fn workspace_read(root: &Path, path: &str) -> Result<String> {
+    let relative = workspace_relative_path(path, false)?;
+    let file = resolve_workspace_path(root, &relative, false)?;
+    if !file.is_file() {
+        return Err(anyhow!("Workspace path is not a file"));
+    }
+    let metadata = fs::metadata(&file)?;
+    if metadata.len() > MAX_WORKSPACE_FILE_BYTES {
+        return Err(anyhow!("Workspace files must be smaller than 1 MB"));
+    }
+    fs::read_to_string(file).context("Workspace file is not valid UTF-8 or could not be read")
+}
+
+pub fn workspace_write(root: &Path, path: &str, content: &str) -> Result<()> {
+    if content.len() as u64 > MAX_WORKSPACE_FILE_BYTES {
+        return Err(anyhow!("Workspace files must be smaller than 1 MB"));
+    }
+    let relative = workspace_relative_path(path, false)?;
+    let root = canonical_workspace(root)?;
+    let destination = root.join(relative);
+    let relative_parent = Path::new(path).parent().ok_or_else(|| anyhow!("Invalid workspace path"))?;
+    let mut parent = root.clone();
+    for component in relative_parent.components() {
+        let Component::Normal(name) = component else { continue };
+        parent.push(name);
+        match fs::symlink_metadata(&parent) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Err(anyhow!("Workspace parent paths must be real directories"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&parent)?,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let canonical_parent = parent.canonicalize()?;
+    if !canonical_parent.starts_with(&root) {
+        return Err(anyhow!("Workspace paths cannot escape the workspace"));
+    }
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(anyhow!("Workspace path must be a regular file, not a symbolic link"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    fs::write(destination, content)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CmdPlan {
     pub command: String,
@@ -1053,7 +1176,7 @@ pub fn plan_cmd(command: &str) -> CmdPlan {
     CmdPlan {
         command: command.trim().to_string(),
         shell: "bash -lc".to_string(),
-        note: "Review the command before running it. It will execute locally on your machine.".to_string(),
+        note: "Review before running: this executes locally with the chat workspace as its working directory, but shell commands may still access files outside it.".to_string(),
     }
 }
 
@@ -1077,6 +1200,15 @@ pub async fn exec_cmd(command: &str, cwd: Option<&std::path::Path>) -> CmdExecRe
             exit_code: None,
         };
     }
+    let Some(cwd) = cwd else {
+        return CmdExecResult {
+            ok: false,
+            command,
+            stdout: String::new(),
+            stderr: "Create a workspace with /create before running commands.".into(),
+            exit_code: None,
+        };
+    };
     // Safety guardrails: timeout + bounded output. Execution is still local and should only be
     // triggered after explicit user confirmation in the UI.
     let mut cmd = Command::new("bash");
@@ -1084,9 +1216,7 @@ pub async fn exec_cmd(command: &str, cwd: Option<&std::path::Path>) -> CmdExecRe
         .arg(&command)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(cwd) = cwd {
-        cmd.current_dir(cwd);
-    }
+    cmd.current_dir(cwd);
     let fut = cmd.output();
     let result = tokio::time::timeout(std::time::Duration::from_secs(30), fut).await;
 
@@ -1102,6 +1232,7 @@ pub async fn exec_cmd(command: &str, cwd: Option<&std::path::Path>) -> CmdExecRe
                 exit_code: out.status.code(),
             }
         }
+
         Ok(Err(e)) => CmdExecResult {
             ok: false,
             command,
@@ -1116,5 +1247,47 @@ pub async fn exec_cmd(command: &str, cwd: Option<&std::path::Path>) -> CmdExecRe
             stderr: "Command timed out after 30s and was terminated".into(),
             exit_code: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_directory(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ichatty-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn workspace_files_can_be_written_read_and_listed() {
+        let root = test_directory("workspace");
+        fs::create_dir_all(&root).unwrap();
+
+        workspace_write(&root, "src/main.rs", "fn main() {}\n").unwrap();
+
+        assert_eq!(workspace_read(&root, "src/main.rs").unwrap(), "fn main() {}\n");
+        assert!(workspace_list(&root, "").unwrap().contains(&"src/main.rs".to_string()));
+        assert!(workspace_write(&root, "../outside.txt", "no").is_err());
+        assert!(workspace_read(&root, "../outside.txt").is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_write_does_not_follow_symlinked_directories() {
+        use std::os::unix::fs::symlink;
+
+        let root = test_directory("workspace-link");
+        let outside = test_directory("workspace-outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, root.join("linked")).unwrap();
+
+        assert!(workspace_write(&root, "linked/new.txt", "no").is_err());
+        assert!(!outside.join("new.txt").exists());
+
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 }

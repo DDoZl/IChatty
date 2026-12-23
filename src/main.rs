@@ -58,6 +58,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/investigate", post(api::investigate))
         .route("/api/tools/cmd/plan", post(api::tool_cmd_plan))
         .route("/api/tools/cmd/exec", post(api::tool_cmd_exec))
+        .route("/api/workspace/list", post(api::workspace_list))
+        .route("/api/workspace/read", post(api::workspace_read))
         .route("/api/history", get(api::list_history).post(api::save_history))
         .route("/api/history/:id", get(api::get_history).delete(api::delete_history))
         .route("/api/new_chat", post(api::new_chat))

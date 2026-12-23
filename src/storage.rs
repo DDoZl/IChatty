@@ -4,7 +4,8 @@ use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
 /// Default base URL for an OpenAI-compatible local AI server.
-pub const DEFAULT_API_URL: &str = "http://localhost:8080/v1";
+pub const DEFAULT_API_URL: &str = "http://192.168.1.9:8080/v1";
+const LEGACY_DEFAULT_API_URL: &str = "http://localhost:8080/v1";
 pub const DEFAULT_LIBRARY_PATH: &str = "~/Documents/AI_Library";
 pub const MAX_CONTEXT_CHARS: usize = 12_000;
 
@@ -30,6 +31,15 @@ fn default_multi_sources() -> Vec<String> {
     vec!["web".into(), "wikipedia".into(), "github".into(), "docs".into()]
 }
 fn default_reasoning_mode() -> String { "auto".to_string() }
+
+fn migrate_default_api_url(config: &mut AppConfig) -> bool {
+    if config.api_url.trim_end_matches('/') == LEGACY_DEFAULT_API_URL {
+        config.api_url = DEFAULT_API_URL.to_string();
+        true
+    } else {
+        false
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemProfile {
@@ -148,8 +158,49 @@ impl Storage {
     }
 
     /// Workspace folder for a conversation (used by /create).
-    pub fn workspace_dir(chat_id: &str) -> PathBuf {
-        Self::data_dir().join("workspaces").join(chat_id)
+    pub fn workspace_dir(chat_id: &str) -> Option<PathBuf> {
+        Uuid::parse_str(chat_id)
+            .ok()
+            .map(|id| Self::data_dir().join("workspaces").join(id.to_string()))
+    }
+
+    pub fn create_workspace(chat_id: &str) -> Result<PathBuf> {
+        let dir = Self::workspace_dir(chat_id).ok_or_else(|| anyhow::anyhow!("Invalid conversation workspace id"))?;
+        let parent = dir.parent().ok_or_else(|| anyhow::anyhow!("Invalid workspace path"))?;
+        fs::create_dir_all(Self::data_dir())?;
+        match fs::symlink_metadata(parent) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                anyhow::bail!("Workspace directory must be a real directory")
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(parent)?,
+            Err(error) => return Err(error.into()),
+        }
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                anyhow::bail!("Workspace must be a real directory")
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&dir)?,
+            Err(error) => return Err(error.into()),
+        }
+        Self::existing_workspace_dir(chat_id).ok_or_else(|| anyhow::anyhow!("Could not resolve workspace directory"))
+    }
+
+    pub fn existing_workspace_dir(chat_id: &str) -> Option<PathBuf> {
+        let dir = Self::workspace_dir(chat_id)?;
+        let parent = dir.parent()?;
+        let parent_metadata = fs::symlink_metadata(parent).ok()?;
+        if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+            return None;
+        }
+        let canonical_parent = parent.canonicalize().ok()?;
+        let metadata = fs::symlink_metadata(&dir).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return None;
+        }
+        let canonical_dir = dir.canonicalize().ok()?;
+        (canonical_dir.parent() == Some(canonical_parent.as_path())).then_some(canonical_dir)
     }
 
     pub fn load() -> Result<Self> {
@@ -161,6 +212,7 @@ impl Storage {
         }
         let data = fs::read_to_string(path)?;
         let mut s: Storage = serde_json::from_str(&data).unwrap_or_default();
+        let migrated_api_url = migrate_default_api_url(&mut s.config);
         if s.conversations.is_empty() {
             let conv = Conversation::new();
             s.active_conversation_id = Some(conv.id.clone());
@@ -172,6 +224,9 @@ impl Storage {
         // ensure config has default profiles if missing/empty
         if s.config.system_profiles.is_empty() {
             s.config.system_profiles = AppConfig::default().system_profiles;
+        }
+        if migrated_api_url {
+            s.save()?;
         }
         Ok(s)
     }
@@ -279,4 +334,21 @@ pub fn trim_to_chars(input: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_loopback_default_is_migrated_without_overwriting_custom_urls() {
+        let mut config = AppConfig::default();
+        config.api_url = format!("{LEGACY_DEFAULT_API_URL}/");
+        assert!(migrate_default_api_url(&mut config));
+        assert_eq!(config.api_url, DEFAULT_API_URL);
+
+        config.api_url = "http://localhost:9000/v1".to_string();
+        assert!(!migrate_default_api_url(&mut config));
+        assert_eq!(config.api_url, "http://localhost:9000/v1");
+    }
 }

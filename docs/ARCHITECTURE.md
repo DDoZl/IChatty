@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes how IChatty (binary name: `ps4-ai`, kept for backward compatibility) is structured and how requests flow through the system. The app works with any OpenAI-compatible local AI server and is not tied to a specific device or model.
+This document describes how IChatty (executable name: `ichatty`; legacy data directory: `ps4-ai`) is structured and how requests flow through the system. The app works with any OpenAI-compatible local AI server and is not tied to a specific device or model.
 
 ## Overview
 
@@ -31,7 +31,7 @@ HTTP handlers and the chat orchestration layer.
 Key responsibilities:
 - **Config/health**: `get_config`, `set_config`, `health` (checks `GET <api_url>/models` with a short timeout; older configs using `ps4_url` still load).
 - **Tool endpoints**: thin wrappers around `tools::*` (`/api/tools/web|url|arbol|github|wikipedia|arxiv|docs|multi`).
-- **Command endpoints**: `/api/tools/cmd/plan` (returns a plan) and `/api/tools/cmd/exec` (runs locally; cwd is the current conversation's workspace folder if it exists, created via `/create`).
+- **Command endpoints**: `/api/tools/cmd/plan` (returns a plan) and `/api/tools/cmd/exec` (requires a valid conversation workspace as cwd and explicit UI confirmation).
 - **History**: list/get/save/delete conversations and `new_chat`.
 - **Logs**: `GET /api/logs` (in-memory). Entries carry a `chat_id` and are split by chat in the UI; they are removed when their chat is deleted.
 - **Investigation (SSE)**: `/api/investigate` streams progress (`status`, `results`, `source`, `source_error`, `done`, `error`).
@@ -39,7 +39,7 @@ Key responsibilities:
 
 Important helpers in `api.rs`:
 - `build_chat_body(...)` - builds the OpenAI-style request (`messages`, `stream`, `temperature`, `chat_template_kwargs.enable_thinking`, and optionally `tools`).
-- `tool_definitions()` - OpenAI tool schemas exposed to the model (`web_search`, `github_search`, `wikipedia_search`, `arxiv_search`, `docs_search`, `read_url`, `search_arbol`, `multi_search`, `propose_cmd`).
+- `tool_definitions()` - OpenAI tool schemas exposed to the model (research, workspace file operations, and command planning).
 - `request_model_once(...)` - non-streaming probe used to detect tool calls or lack of tool support.
 - `execute_tool_call(...)` - dispatches model tool calls to `tools.rs`.
 - `maybe_run_slash_tool(...)` - detects `/web /gh /url /arbol /wiki /arxiv /docs /multi /create` prefixes and runs the tool server-side before calling the model.
@@ -58,7 +58,8 @@ All research/command primitives and the evidence model.
 - **Docs**: web search constrained to common doc domains.
 - **Multi**: runs several tools and merges sources (caps total sources).
 - **Local library**: walks a directory for `.md/.txt`, scores by filename/path/content token matches, returns snippets.
-- **Cmd**: `plan_cmd` (no execution) and `exec_cmd` (`bash -lc`, 30s timeout, bounded stdout/stderr, captures exit code).
+- **Workspace**: model tools list/read/write files only inside the active conversation's workspace. Paths are relative, symbolic-link escapes are rejected, and individual files are capped at 1 MB.
+- **Cmd**: `plan_cmd` (no execution) and `exec_cmd` (`bash -lc`, requires a workspace, 30s timeout, bounded stdout/stderr, captures exit code). The workspace is only the working directory and is not a shell sandbox.
 
 ### `src/storage.rs`
 Persistence and data model.
@@ -70,9 +71,9 @@ Persistence and data model.
 - Limits: `MAX_CONTEXT_CHARS` (12,000 chars) used when building prompts/tool context.
 
 ### `static/`
-- `index.html` - layout (sidebar history with per-chat token stats, top bar with health/active-assistant/Config/Logs buttons, chat context bar with active chat title/message/token counts and an "Isolated context" badge, chat, composer, Configuration modal, logs modal). Quick-access chips and quick prompt cards were removed; slash commands are available via a datalist in the composer.
-- `app.js` - UI state, calls `/api/*`, renders streaming SSE, investigation cards, logs modal, and cmd confirmation flow.
-- `style.css` - styling.
+- `index.html` - layout (sidebar history, chat context bar, slash-command picker, collapsible reasoning/activity controls, Configuration modal, logs modal).
+- `app.js` - UI state, slash-command keyboard navigation, streaming SSE, collapsible investigation cards, logs modal, and command confirmation flow.
+- `style.css` - styling, streaming/research indicators, and reduced-motion support.
 
 ## Request flow: chat (`POST /api/chat`, SSE)
 
@@ -90,7 +91,7 @@ Persistence and data model.
    - If the server rejects tools / doesn't support them: falls back to direct streaming.
 7. **Final streaming**: `POST <api_url>/chat/completions` with `stream: true`; forwards model SSE deltas as `reasoning`/`delta`/`usage`/`done` events. Handles `[DONE]`.
 
-The client also supports a **forced search mode**: when `search_mode` is not `auto` and the user didn't type a slash command, the UI may call `/api/investigate` first, then send the enriched prompt to `/api/chat`.
+The client also supports a **forced search mode**: when `search_mode` is not `auto` and the user didn't type a slash command, the UI may call `/api/investigate` first, then send the enriched prompt to `/api/chat`. Multi-source mode runs configured sources concurrently.
 
 ## Evidence model
 
@@ -129,7 +130,7 @@ The client also supports a **forced search mode**: when `search_mode` is not `au
 ```json
 {
   "config": {
-    "ps4_url": "http://localhost:8080/v1",
+    "ps4_url": "http://192.168.1.9:8080/v1",
     "library_path": "~/Documents/AI_Library",
     "system_profile": "Precise Coding",
     "system_profiles": [{ "name": "...", "prompt": "..." }],
@@ -172,4 +173,4 @@ Notes:
 - The tool-calling probe assumes OpenAI-compatible tool-call semantics; unsupported servers fall back to streaming. 
 - The frontend is a single `static/app.js` file (no bundler, no ES modules yet). Extracting it into ES modules would be a good future refactor; the backend modules (`src/main.rs`, `src/api.rs`, `src/tools.rs`, `src/storage.rs`) are already separated.
 
-This is an honest, vibecoded project: expect rough edges and prefer small, well-tested changes.
+The project is under active development; prefer small, well-tested changes and update the documentation alongside behavior changes.

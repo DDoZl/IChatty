@@ -1,7 +1,6 @@
 # IChatty
 
-IChatty is a small, local chat UI for any OpenAI-compatible local AI model or server.  
-It was 100% vibecoded with heavy supervision, and this repo now includes docs so friends can collaborate safely.
+IChatty is a local chat UI for any OpenAI-compatible local AI model or server. Its Rust backend serves a lightweight web interface and keeps configuration and conversations on the user's machine.
 
 The app is a native Rust binary (Axum) that serves an embedded web UI, proxies chat requests to a configurable local AI endpoint, and adds tool-augmented research (web/GitHub/Wikipedia/arXiv/docs/local files) with evidence citations.
 
@@ -13,6 +12,9 @@ The app is a native Rust binary (Axum) that serves an embedded web UI, proxies c
 - **Tool-augmented research** with evidence sources labeled `[S1]`, `[S2]`, etc.
   - Built-in tools (slash commands): `/web`, `/gh`, `/wiki`, `/arxiv`, `/docs`, `/url`, `/arbol`, `/multi`, `/cmd` (plan only), `/create`.
 - **Automatic tool-calling loop** (server-side) when the model supports OpenAI-style tool calls; falls back to direct streaming when it doesn't.
+- **Workspace-aware coding tools**: create a per-chat project folder with `/create`; the model can list, read, and write files there. A right-hand file explorer opens automatically, with a read-only preview; shell commands require explicit confirmation.
+- **Slash-command picker** with keyboard navigation, plus independent toggles for reasoning and tool activity.
+- **Parallel multi-source research** to gather evidence from configured sources concurrently.
 - **Search mode** configurable (auto/web/github/wikipedia/arxiv/docs/arbol/multi) in the Configuration modal.
 - **Local library search** (`/arbol`) over `.md` and `.txt` files in a configured folder.
 - **Command planning/execution with confirmation** (`/cmd` plans; execution happens only after an explicit UI action).
@@ -40,7 +42,7 @@ The app is a native Rust binary (Axum) that serves an embedded web UI, proxies c
                v
     +---------------------------------------------+
     |  Local AI server (OpenAI-compatible API)    |
-    |  e.g. http://localhost:8080/v1              |
+    |  e.g. http://192.168.1.9:8080/v1            |
     +---------------------------------------------+
 ```
 
@@ -70,14 +72,14 @@ LOCAL_AI_PORT=3847 cargo run
 
 ```bash
 cargo build --release
-./target/release/ps4-ai
+./target/release/ichatty
 ```
 
 ## Configuration
 
 You can configure the app from the UI (Configuration modal) or by editing the stored config file.
 
-- **Local AI API URL**: OpenAI-compatible base URL, default `http://localhost:8080/v1`. Point it at any local or self-hosted compatible server.
+- **Local AI API URL**: OpenAI-compatible base URL, default `http://192.168.1.9:8080/v1`. Point it at any local or self-hosted compatible server.
 - **Library path** (for `/arbol`): default `~/Documents/AI_Library`.
 - **Assistants**: selectable/editable profiles with a custom name, system prompt, and photo (upload a local image, an image URL, or an emoji). Uploaded photos are resized to 128×128 JPEG and stored in the local config. The active assistant's name and avatar appear in the top bar, sidebar, and message headers.
 - **Search mode**: `auto`, `web`, `github`, `wikipedia`, `arxiv`, `docs`, `arbol`, `multi`.
@@ -90,11 +92,12 @@ Configuration and history are persisted to:
 ~/.local/share/ps4-ai/storage.json
 ```
 
-(The directory name `ps4-ai` and the binary name are kept for backward compatibility with existing installs; the app itself is backend-agnostic. Resolved via `dirs::data_local_dir()`, typically `~/.local/share` on Linux.)
+(The `ps4-ai` data directory is retained for compatibility with existing installs; the executable is named `ichatty`. Resolved via `dirs::data_local_dir()`, typically `~/.local/share` on Linux.)
 
 ## How to use
 
 - Type a normal message to chat with the configured local AI model.
+- Type `/` in the composer to search and select a tool; use the arrow keys and Enter/Tab, or click a suggestion.
 - Use slash commands to force a tool:
   - `/web <query>` - DuckDuckGo search + reads top sources.
   - `/gh <query>` - GitHub repo search + README excerpts.
@@ -106,6 +109,7 @@ Configuration and history are persisted to:
   - `/multi <query>` - combine multiple sources.
   - `/cmd <command>` - **plan** a local shell command (does not execute). The UI shows a confirmation step; only then is `/api/tools/cmd/exec` called.
   - `/create` - create a workspace folder for the current chat. Commands executed via `/api/tools/cmd/exec` then run with that folder as the working directory (e.g. `python3 script.py` runs inside the folder).
+    - After creating it, ask the assistant to inspect, create, or edit project files. File tools are restricted to that chat's workspace and files are limited to 1 MB.
 
 The assistant is instructed to answer using tool evidence and cite sources as `[S1]`, `[S2]`, etc.
 
@@ -118,7 +122,8 @@ The assistant is instructed to answer using tool evidence and cite sources as `[
 
 - `/cmd` executes commands locally via `bash -lc` with a **30s timeout** and bounded output. Treat it as dangerous:
   - The server plans commands separately (`/api/tools/cmd/plan`) and executes only on `/api/tools/cmd/exec`.
-  - The UI is meant to require explicit confirmation before execution. Do not bypass this.
+  - Execution requires an existing chat workspace and explicit confirmation. The workspace is the working directory, **not** a sandbox: shell commands may still access other local files. Do not run untrusted commands.
+  - Model file tools can only read/write relative paths inside the active chat workspace; they reject traversal and symbolic-link escapes.
   - Never run untrusted commands. Review every command before confirming.
 - The configured API URL and tool fetchers make network requests. Only point the app at a server you trust.
 - There is no authentication; the server listens on localhost only. Do not expose it to untrusted networks.
