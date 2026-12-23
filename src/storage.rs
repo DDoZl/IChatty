@@ -17,17 +17,24 @@ pub struct AppConfig {
     pub search_mode: String,
     #[serde(default = "default_multi_sources")]
     pub multi_sources: Vec<String>,
+    /// Reasoning mode: "auto" (let the model decide), "off" (never), "on" (always force).
+    #[serde(default = "default_reasoning_mode")]
+    pub reasoning_mode: String,
 }
 
 fn default_search_mode() -> String { "auto".to_string() }
 fn default_multi_sources() -> Vec<String> {
     vec!["web".into(), "wikipedia".into(), "github".into(), "docs".into()]
 }
+fn default_reasoning_mode() -> String { "auto".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemProfile {
     pub name: String,
     pub prompt: String,
+    /// Optional avatar (emoji or URL) shown for this profile.
+    #[serde(default)]
+    pub avatar: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -35,23 +42,27 @@ impl Default for AppConfig {
         Self {
             ps4_url: DEFAULT_PS4_URL.to_string(),
             library_path: DEFAULT_LIBRARY_PATH.to_string(),
-            system_profile: "Precise Coding".to_string(),
+            system_profile: "Coding".to_string(),
             system_profiles: vec![
                 SystemProfile {
-                    name: "Precise Coding".to_string(),
-                    prompt: "You are ps4-ai, a local technical assistant. Answer with precision, correct code, and concrete steps. If information is missing, say so briefly. Do not invent sources.".to_string(),
+                    name: "Coding".to_string(),
+                    prompt: "You are a coding assistant. Help write, debug, and explain code. Be precise and concrete.".to_string(),
+                    avatar: None,
                 },
                 SystemProfile {
-                    name: "Direct Research".to_string(),
-                    prompt: "You are ps4-ai, a local research assistant. Summarize clearly, separate facts from assumptions, and cite only the provided sources. Do not invent links.".to_string(),
+                    name: "Architecture".to_string(),
+                    prompt: "You are an architecture designer. Design systems, propose structures, and explain trade-offs.".to_string(),
+                    avatar: None,
                 },
                 SystemProfile {
-                    name: "Direct / No Fluff".to_string(),
-                    prompt: "You are ps4-ai, a direct local assistant. Prioritize usefulness and accuracy. Respond clearly and completely within the user's constraints.".to_string(),
+                    name: "Research".to_string(),
+                    prompt: "You are a research assistant. Find and summarize information from sources. Cite only provided sources.".to_string(),
+                    avatar: None,
                 },
             ],
             search_mode: default_search_mode(),
             multi_sources: default_multi_sources(),
+            reasoning_mode: default_reasoning_mode(),
         }
     }
 }
@@ -66,7 +77,7 @@ impl AppConfig {
                 self.system_profiles
                     .first()
                     .map(|p| p.prompt.clone())
-                    .unwrap_or_else(|| "You are ps4-ai, a helpful assistant.".to_string())
+                    .unwrap_or_else(|| "You are a helpful assistant.".to_string())
             })
     }
 }
@@ -131,6 +142,11 @@ impl Storage {
 
     pub fn data_path() -> PathBuf {
         Self::data_dir().join("storage.json")
+    }
+
+    /// Workspace folder for a conversation (used by /create).
+    pub fn workspace_dir(chat_id: &str) -> PathBuf {
+        Self::data_dir().join("workspaces").join(chat_id)
     }
 
     pub fn load() -> Result<Self> {

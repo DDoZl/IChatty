@@ -1066,7 +1066,7 @@ pub struct CmdExecResult {
     pub exit_code: Option<i32>,
 }
 
-pub async fn exec_cmd(command: &str) -> CmdExecResult {
+pub async fn exec_cmd(command: &str, cwd: Option<&std::path::Path>) -> CmdExecResult {
     let command = command.trim().to_string();
     if command.is_empty() {
         return CmdExecResult {
@@ -1079,12 +1079,15 @@ pub async fn exec_cmd(command: &str) -> CmdExecResult {
     }
     // Safety guardrails: timeout + bounded output. Execution is still local and should only be
     // triggered after explicit user confirmation in the UI.
-    let fut = Command::new("bash")
-        .arg("-lc")
+    let mut cmd = Command::new("bash");
+    cmd.arg("-lc")
         .arg(&command)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+        .stderr(Stdio::piped());
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
+    let fut = cmd.output();
     let result = tokio::time::timeout(std::time::Duration::from_secs(30), fut).await;
 
     match result {

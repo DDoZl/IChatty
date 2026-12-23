@@ -25,6 +25,7 @@ pub struct ConfigUpdate {
     pub system_profiles: Option<Vec<storage::SystemProfile>>,
     pub search_mode: Option<String>,
     pub multi_sources: Option<Vec<String>>,
+    pub reasoning_mode: Option<String>,
 }
 
 pub async fn get_config(State(state): State<AppState>) -> impl IntoResponse {
@@ -81,6 +82,12 @@ pub async fn set_config(State(state): State<AppState>, Json(payload): Json<Confi
     if let Some(ms) = payload.multi_sources {
         let cleaned: Vec<String> = ms.into_iter().map(|x| x.trim().to_lowercase()).filter(|x| ["web","github","wikipedia","arxiv","docs","arbol"].contains(&x.as_str())).collect();
         if !cleaned.is_empty() { st.config.multi_sources = cleaned; }
+    }
+    if let Some(rm) = payload.reasoning_mode {
+        let rm = rm.trim().to_lowercase();
+        if ["auto","off","on"].contains(&rm.as_str()) {
+            st.config.reasoning_mode = rm;
+        }
     }
     if let Err(e) = st.save() {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": e.to_string()}))).into_response();
@@ -205,12 +212,6 @@ pub async fn tool_multi(State(state): State<AppState>, Json(payload): Json<Multi
 pub async fn get_logs(State(state): State<AppState>) -> impl IntoResponse {
     let logs = state.logs.lock().await;
     Json(json!({"ok": true, "items": logs.clone()}))
-}
-
-pub async fn clear_logs(State(state): State<AppState>) -> impl IntoResponse {
-    let mut logs = state.logs.lock().await;
-    logs.clear();
-    Json(json!({"ok": true}))
 }
 
 pub async fn push_log(state: &AppState, entry: Value) {
@@ -401,9 +402,21 @@ pub struct CmdExecReq {
     pub command: String,
 }
 
-pub async fn tool_cmd_exec(Json(payload): Json<CmdExecReq>) -> impl IntoResponse {
+pub async fn tool_cmd_exec(State(state): State<AppState>, Json(payload): Json<CmdExecReq>) -> impl IntoResponse {
     // No PS4 lock here; command runs locally. The result may be sent to PS4 later by /chat.
-    let res = tools::exec_cmd(&payload.command).await;
+    // If the current conversation has a workspace folder (created via /create), run the
+    // command from that folder so files created there can be executed directly.
+    let cwd = {
+        let st = state.storage.lock().await;
+        match st.active_conversation_id.clone() {
+            Some(id) => {
+                let dir = storage::Storage::workspace_dir(&id);
+                if dir.is_dir() { Some(dir) } else { None }
+            }
+            None => None,
+        }
+    };
+    let res = tools::exec_cmd(&payload.command, cwd.as_deref()).await;
     Json(res)
 }
 
@@ -439,6 +452,11 @@ pub async fn get_history(State(state): State<AppState>, Path(id): Path<String>) 
 pub async fn delete_history(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
     let mut st = state.storage.lock().await;
     let removed = st.delete_conversation(&id);
+    // Logs are split by chat; remove the logs of the deleted chat.
+    {
+        let mut logs = state.logs.lock().await;
+        logs.retain(|l| l.get("chat_id").and_then(|c| c.as_str()).map(|c| c != id).unwrap_or(true));
+    }
     let _ = st.save();
     Json(json!({"ok": removed, "active_conversation_id": st.active_conversation_id}))
 }
@@ -496,7 +514,7 @@ fn sse_event(name: &str, data: Value) -> Event {
 
 pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest>) -> Response {
     // Prepare config snapshot
-    let (config, _conv_id) = {
+    let (config, conv_id) = {
         let st = state.storage.lock().await;
         let conv_id = payload.conversation_id.clone().or_else(|| st.active_conversation_id.clone());
         (st.config.clone(), conv_id)
@@ -505,8 +523,14 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
     let ps4_url = config.ps4_url.trim_end_matches('/').to_string();
     let system_prompt = config.active_prompt();
     let search_mode = payload.search_mode.clone().unwrap_or_else(|| config.search_mode.clone());
+    // Reasoning mode: "on" forces thinking on, "off" forces it off, "auto" uses the client flag.
+    let think = match config.reasoning_mode.trim() {
+        "on" => true,
+        "off" => false,
+        _ => payload.think,
+    };
 
-    push_log(&state, json!({"ts": now_ts(), "kind":"chat_request", "ps4_url": ps4_url, "think": payload.think, "auto_tools": payload.auto_tools, "search_mode": search_mode.clone(), "messages": payload.messages.len(), "last_user": payload.messages.iter().rev().find(|m| m.role=="user").map(|m| trim_to_chars(&m.content, 800)).unwrap_or_default()})).await;
+    push_log(&state, json!({"ts": now_ts(), "kind":"chat_request", "chat_id": conv_id.clone().unwrap_or_default(), "ps4_url": ps4_url, "think": think, "auto_tools": payload.auto_tools, "search_mode": search_mode.clone(), "messages": payload.messages.len(), "last_user": payload.messages.iter().rev().find(|m| m.role=="user").map(|m| trim_to_chars(&m.content, 800)).unwrap_or_default()})).await;
 
     // Build messages for PS4 (OpenAI format). Keep same system prefix for cache.
     let mut ps4_messages: Vec<Value> = Vec::new();
@@ -583,7 +607,7 @@ pub async fn chat(State(state): State<AppState>, Json(payload): Json<ChatRequest
         let max_tool_rounds = 2usize;
 
         // log outgoing payload summary
-        push_log(&state, json!({"ts": now_ts(), "kind":"ps4_request", "url": format!("{}/chat/completions", ps4_url), "think": think, "auto_tools": auto_tools, "messages": working_messages.iter().map(|m| json!({"role": m.get("role"), "content_preview": m.get("content").and_then(|c| c.as_str()).map(|t| trim_to_chars(t, 400)).unwrap_or_default()})).collect::<Vec<_>>()})).await;
+        push_log(&state, json!({"ts": now_ts(), "kind":"ps4_request", "chat_id": conv_id.clone().unwrap_or_default(), "url": format!("{}/chat/completions", ps4_url), "think": think, "auto_tools": auto_tools, "messages": working_messages.iter().map(|m| json!({"role": m.get("role"), "content_preview": m.get("content").and_then(|c| c.as_str()).map(|t| trim_to_chars(t, 400)).unwrap_or_default()})).collect::<Vec<_>>()})).await;
 
         if auto_tools {
             loop {
@@ -878,6 +902,22 @@ async fn execute_tool_call(client: &reqwest::Client, library_path: &str, name: &
 async fn maybe_run_slash_tool(state: &AppState, library_path: &str, text: &str) -> Option<tools::ToolResponse> {
     let trimmed = text.trim();
     if trimmed.contains("[TOOL CONTEXT]") { return None; }
+    if trimmed == "/create" || trimmed.starts_with("/create ") {
+        // Create a workspace folder for the current conversation.
+        let st = state.storage.lock().await;
+        let conv_id = st.active_conversation_id.clone().unwrap_or_default();
+        let dir = storage::Storage::workspace_dir(&conv_id);
+        let _ = std::fs::create_dir_all(&dir);
+        return Some(tools::ToolResponse {
+            ok: true,
+            tool: "create".to_string(),
+            query: String::new(),
+            context: format!("Workspace folder created: {}", dir.display()),
+            items: vec![],
+            sources: vec![],
+            error: None,
+        });
+    }
     let (cmd, q) = if let Some(q) = trimmed.strip_prefix("/web ") { ("web", q) }
         else if let Some(q) = trimmed.strip_prefix("/gh ") { ("github", q) }
         else if let Some(q) = trimmed.strip_prefix("/url ") { ("url", q) }
